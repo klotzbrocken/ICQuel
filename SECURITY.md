@@ -6,7 +6,8 @@ Only the latest release receives security fixes. Updates arrive through the in-a
 
 | Version | Supported |
 |---------|-----------|
-| 1.1.x   | yes       |
+| 1.2.x   | yes       |
+| 1.1.x   | no, please update |
 | 1.0.x   | no, please update |
 
 ## Reporting a vulnerability

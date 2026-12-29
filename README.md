@@ -17,7 +17,7 @@ Choose **Theme → Windows XP · MSN Messenger** in the macOS menu bar. The XP t
 
 Double-click a contact to chat. Enter sends, Shift+Enter inserts a line break. Use the drop-down by your name for status, click your display picture to change it, or use **File → Sign Out** to return to the local sign-in view. **Handwrite** lets you send a sketch as a PNG. **Games** includes local Tic-Tac-Toe. See [theme details and limitations](THEMES.md).
 
-The XP theme is available in this working tree. See [Build](#build) to try it locally. The [published releases](https://github.com/klotzbrocken/ICQuel/releases/latest) are separate.
+[Download ICQuel 1.2 for macOS](https://github.com/klotzbrocken/ICQuel/releases/download/v1.2/ICQuel-1.2.dmg) for Apple silicon and Intel Macs running macOS 13 or later. Open the disk image and drag ICQuel into Applications. Existing users can choose **Check for Updates…** in the app menu.
 
 ## Features
 - Five built-in themes include Retro (Windows 98 style), Windows XP (Messenger), Aqua, Classic Mac (Mac OS 8/9 style) and Modern Mac (light/dark). Windows are resizable. Your ID and nickname are visual only.
