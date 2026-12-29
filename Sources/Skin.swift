@@ -53,6 +53,7 @@ struct ButtonBG: View {
     var pressed: Bool; var isDefault = false
     var body: some View {
         switch Theme.skin {
+        case .xp: LunaButtonFace(pressed: pressed, isDefault: isDefault)
         case .win98:
             Color.gray98.overlay(Bevel(raised: !pressed)).overlay(isDefault ? Rectangle().stroke(Color.black, lineWidth: 1).padding(-1) : nil)
         case .platinum:
@@ -83,6 +84,7 @@ struct SkinCheck: View {
     let on: Bool
     var body: some View {
         switch Theme.skin {
+        case .xp: LunaCheck(on: on)
         case .win98: ZStack { Color.white.frame(width: 13, height: 13).overlay(Bevel(raised: false)); if on { Text("✓").font(rf(10, bold: true)).foregroundColor(.black) } }
         case .platinum:
             ZStack { Color.white.frame(width: 12, height: 12).overlay(Bevel(raised: false))
@@ -100,6 +102,7 @@ struct SkinRadio: View {
     let on: Bool
     var body: some View {
         switch Theme.skin {
+        case .xp: LunaCheck(on: on, radio: true)
         case .win98: ZStack { Circle().fill(Color.white).frame(width: 12, height: 12).overlay(Circle().stroke(Color.shade, lineWidth: 1)); if on { Circle().fill(Color.black).frame(width: 4, height: 4) } }
         case .platinum: ZStack { Circle().fill(Color.white).frame(width: 12, height: 12).overlay(Circle().stroke(Color.black, lineWidth: 1)); if on { Circle().fill(Color.black).frame(width: 6, height: 6) } }
         case .aqua:
@@ -163,6 +166,7 @@ struct TabLook: ViewModifier {
     let on: Bool
     func body(content: Content) -> some View {
         switch Theme.skin {
+        case .xp: content.background(LunaTab(on: on))
         case .win98:
             content.background(Color.gray98)
                 .overlay(Rectangle().fill(Color.white).frame(height: 1), alignment: .top)
@@ -183,6 +187,11 @@ struct TabLook: ViewModifier {
 struct SkinThumb: View {
     var body: some View {
         switch Theme.skin {
+        case .xp:
+            RoundedRectangle(cornerRadius: 2)
+                .fill(LinearGradient(colors: [Luna.rgb(0xDBE5FE), Luna.rgb(0xC8D6FB), Luna.rgb(0xB6C5F2)], startPoint: .leading, endPoint: .trailing))
+                .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(Luna.rgb(0x91A6D9), lineWidth: 1))
+                .overlay(VStack(spacing: 1) { ForEach(0..<4, id: \.self) { _ in Luna.rgb(0x839ACF).frame(width: 7, height: 1) } })
         case .win98: Color.gray98.overlay(Bevel(raised: true))
         case .platinum:
             Color.gray98.overlay(Bevel(raised: true)).overlay(VStack(spacing: 1) { ForEach(0..<3, id: \.self) { _ in Color.shade.frame(height: 1) } }.padding(.horizontal, 3))

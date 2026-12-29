@@ -1,20 +1,25 @@
 #!/bin/zsh
-# Visual smoke test: renders every window of the debug build in all four themes and checks that each picture exists and is not blank.
-# Run tools/test.sh for the logic checks. Pictures land in /tmp/icquel-qa/<theme>/ (open them to review the look).
-cd "$(dirname "$0")/.."
-DEBUG_BUILD=1 APP_OUT=/tmp/icquel-qa.app ./build.sh 2>&1 | grep -E "error:" && { echo "build failed"; exit 1; }
-rm -rf /tmp/icquel-qa; fail=0
-caffeinate -d -t 1200 & cafe=$!   # a sleeping display renders blank pictures
-for t in classic modern aqua platinum; do
-  mkdir -p /tmp/icquel-qa/$t
-  ICQ_THEME=$t ICQ_SNAPSHOT=/tmp/icquel-qa/$t /tmp/icquel-qa.app/Contents/MacOS/ICQuel >/dev/null 2>&1 &
-  pid=$!; for i in {1..120}; do kill -0 $pid 2>/dev/null || break; sleep 1; done   # a run that does not end by itself is a failure (e.g. a modal alert)
-  if kill -0 $pid 2>/dev/null; then echo "$t: run did not finish (blocked?)"; kill $pid; fail=1; fi
-  n=$(ls /tmp/icquel-qa/$t/*.png 2>/dev/null | wc -l | tr -d ' ')
-  small=$(find /tmp/icquel-qa/$t -name '*.png' -size -3k | wc -l | tr -d ' ')
-  echo "$t: $n pictures, $small suspiciously small"
-  [ "$n" -lt 20 ] && { echo "  too few pictures"; fail=1 }
-  [ "$small" -gt 0 ] && { find /tmp/icquel-qa/$t -name '*.png' -size -3k; fail=1 }
-done
-kill $cafe 2>/dev/null
-exit $fail
+# Check each DebugHooks window in all five themes, or just one with e.g. tools/qa.sh xp.
+# Set ICQ_DEBUG_APP to reuse an existing debug build.
+# Keep each QA run for inspection. screenshots.sh uses --previews for just the two README images.
+set -euo pipefail
+if [[ ${1:-} == --previews && -d ${2:-} ]]; then
+    out=${2:A}
+    mode=previews
+    shift 2
+else
+    mode=all
+fi
+selected=${1:-all}
+if (( $# > 1 )) || [[ $selected != (classic|modern|platinum|aqua|xp|all) ]]; then
+    echo "Choose one theme (classic, modern, platinum, aqua, xp) or omit it to render all five." >&2
+    exit 2
+fi
+source "${0:A:h}/test.sh"
+if [[ $mode == all ]]; then out=$(mktemp -d /tmp/icquel-qa.XXXXXX); fi
+echo "Rendering windows in $out"
+caffeinate -d -w "$$" &  # A sleeping display can produce blank snapshots.
+if [[ $mode == all && $selected == all && ${ICQ_QA_SCALE:-1.05} == 1.05 ]]; then
+    env -u ICQ_THEME ICQ_THEMELOOP=all "$binary"
+fi
+/usr/bin/python3 -u "${0:A:h}/check_snapshots.py" "$binary" "$out" "$mode" "$selected"

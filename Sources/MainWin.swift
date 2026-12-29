@@ -30,6 +30,7 @@ private struct Arrow: View {
 private struct Dither: View { // scroll bar track
     var body: some View {
         switch Theme.skin {
+        case .xp: LinearGradient(colors: [Luna.rgb(0xEEEDE5), Luna.rgb(0xFEFEFB)], startPoint: .leading, endPoint: .trailing)
         case .win98: checker(.white, Color.gray98)
         case .platinum: checker(Color(white: 0.93), Color(white: 0.68)).overlay(Rectangle().stroke(Color.black, lineWidth: 1))
         case .aqua: LinearGradient(colors: [Color(white: 0.82), Color(white: 0.97)], startPoint: .leading, endPoint: .trailing).overlay(Rectangle().stroke(Color(white: 0.6), lineWidth: 1))

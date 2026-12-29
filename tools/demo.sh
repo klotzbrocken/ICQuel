@@ -1,8 +1,10 @@
 #!/bin/zsh
-# Starts ICQuel on made-up data (random nicknames, fake iMessage contacts) for screenshots. Your real data is not touched.
-# The demo data lives in /tmp/icquel-demo and is recreated on every run.  Usage: tools/demo.sh
-cd "$(dirname "$0")/.."
-D=/tmp/icquel-demo
-python3 tools/make_dummy_store.py $D || exit 1
-pkill ICQuel; sleep 1
-open -n --env ICQUEL_DATA_DIR=$D ICQuel.app
+# Start an independent debug instance with a temporary profile, even when the real app is running.
+set -euo pipefail
+source "${0:A:h}/test.sh"
+(
+    demo_dir=$(mktemp -d /tmp/icquel-demo.XXXXXX)
+    trap 'rm -rf -- "$demo_dir"' EXIT
+    python3 "${0:A:h}/make_dummy_store.py" "$demo_dir"
+    ICQ_XP_DEMO=1 ICQ_SAMPLE_PROFILE="$demo_dir/store.json" "$binary"
+)

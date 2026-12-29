@@ -2,6 +2,7 @@
 // ICQuel WhatsApp bridge: JSON Lines over stdin/stdout, logs on stderr only.
 // Usage: node bridge.js <dataDir> | node bridge.js --selftest
 const fs = require('fs');
+const { randomUUID } = require('crypto');
 const path = require('path');
 const readline = require('readline');
 
@@ -38,21 +39,70 @@ function lines(onLine, onEnd) {
   rl.on('close', onEnd);
 }
 
+// The helper never assumes a linked account has approved every chat. Swift sees
+// only the routing envelope until it accepts this specific message. A bounded
+// in-flight map suppresses duplicate notifications before a download starts.
+function inboundGate() {
+  const waiting = new Map(), active = new Set(), recent = new Set();
+  let next = 0;
+  function reset() {
+    for (const complete of waiting.values()) complete(false);
+    recent.clear();
+  }
+  function answer(c) {
+    const complete = waiting.get(c.request);
+    if (complete) complete(c.allow === true);
+  }
+  async function run(envelope, read) {
+    const { id, jid, alt, group, fromMe } = envelope;
+    if (!jid || !id || active.size >= 256) return;
+    const key = jid + '\0' + id;
+    if (active.has(key) || recent.has(key)) return;
+    active.add(key);
+    try {
+      const allowed = await new Promise(resolve => {
+        const request = String(++next);
+        const expire = setTimeout(() => complete(false), 15000);
+        function complete(approved) {
+          waiting.delete(request); clearTimeout(expire); resolve(approved);
+        }
+        waiting.set(request, complete);
+        emit({ type: 'authorize', request, id, jid, alt, group, fromMe });
+      });
+      if (!allowed) return;
+      const body = await read();
+      if (!body) return;
+      emit({ type: 'message', ...envelope, ...body });
+      recent.add(key);
+      if (recent.size > 512) recent.delete(recent.values().next().value);
+    } finally { active.delete(key); }
+  }
+  return { run, answer, reset };
+}
+
 function selftest() {
-  const t0 = Date.now() + 1000;
-  const send = (id) => emit({ type: 'sent', id: id || '', ok: true });
-  lines((c) => {
+  const gate = inboundGate();
+  lines(c => {
     if (c.cmd === 'quit') return exit(0);
-    if (Date.now() <= t0) {
-      send(c.id);
-      if (c.cmd === 'chats') emit({ type: 'chats', chats: [{ jid: '4915112345678@s.whatsapp.net', name: 'Test', group: false, last: 'hello', ts: 1700000000 }] });
-    }
-  }, () => {});
+    if (c.cmd === 'authorize') return gate.answer(c);
+    if (c.cmd === 'chats') emit({ type: 'chats', chats: [{ jid: '4915112345678@s.whatsapp.net', name: 'Test', group: false, ts: 1700000000 }] });
+    else if (c.cmd === 'send' || c.cmd === 'sendFile') emit({ type: 'sent', id: c.id, ok: true, messageID: 'test-' + c.id });
+  }, () => gate.reset());
   emit({ type: 'qr', data: '2@selftest-qr-string' });
   emit({ type: 'ready', me: '4915100000000:1@s.whatsapp.net' });
-  emit({ type: 'message', id: 'M1', jid: '4915112345678@s.whatsapp.net', from: '4915112345678@s.whatsapp.net', name: 'Test', text: 'hello from selftest', group: false, ts: 1700000000, fromMe: false, files: [] });
-  emit({ type: 'message', id: 'M2', jid: '123-456@g.us', from: '4915112345678@s.whatsapp.net', name: 'Test', text: '', group: true, ts: 1700000001, fromMe: false, files: ['/tmp/selftest/media/pic.jpg'] });
-  setTimeout(() => { emit({ type: 'closed', reason: 'selftest done', loggedOut: false }); exit(0); }, 1100);
+  const base = { from: '4915112345678@s.whatsapp.net', name: 'Test', group: false, ts: 1700000000, fromMe: false };
+  const chat = { ...base, id: 'M1', jid: '4915112345678@s.whatsapp.net', alt: '42@lid' };
+  const group = { ...base, id: 'M2', jid: '123-456@g.us', group: true };
+  const unknown = { ...base, id: 'M3', jid: '49999999999@s.whatsapp.net' };
+  let downloads = 0;
+  const image = async () => { downloads++; return { text: '', files: ['/tmp/selftest/media/pic.jpg'] }; };
+  Promise.all([
+    gate.run(chat, async () => ({ text: 'hello from selftest', files: [] })),
+    gate.run(group, image), gate.run(group, image), gate.run(unknown, image)
+  ]).then(() => {
+    emit({ type: 'closed', reason: downloads === 1 ? 'selftest done' : 'unexpected media download count', loggedOut: false });
+    exit(downloads === 1 ? 0 : 1);
+  });
 }
 
 async function main(dataDir) {
@@ -63,7 +113,7 @@ async function main(dataDir) {
   const logger = pino({ level: 'warn' }, pino.destination(2));
   const mediaDir = path.join(dataDir, 'media');
   const authDir = path.join(dataDir, 'auth');
-  fs.mkdirSync(mediaDir, { recursive: true });
+  const gate = inboundGate();
 
   const chats = new Map(); // jid -> {jid,name,group,last,ts}
   const names = new Map(); // jid -> name
@@ -82,11 +132,11 @@ async function main(dataDir) {
   }
   function noteMsg(msg) {
     const jid = msg.key && msg.key.remoteJid;
-    const m = normalizeMessageContent(msg.message);
+    if (!jid || jid === 'status@broadcast') return;
     const ts = toNum(msg.messageTimestamp);
     const c = chats.get(jid);
     if (c && ts && ts < c.ts) return;
-    touchChat(jid, { last: textOf(m) || (m ? '[' + Object.keys(m)[0].replace('Message', '') + ']' : ''), ts });
+    touchChat(jid, { ts });
     if (msg.pushName && !msg.key.fromMe && !jid.endsWith('@g.us')) { names.set(jid, msg.pushName); if (!chats.get(jid).name) chats.get(jid).name = msg.pushName; }
   }
 
@@ -106,27 +156,35 @@ async function main(dataDir) {
     const jid = key.remoteJid;
     if (!jid || jid === 'status@broadcast' || !msg.message) return;
     noteMsg(msg);
-    const m = normalizeMessageContent(msg.message);
-    if (!m || m.protocolMessage || m.reactionMessage || m.senderKeyDistributionMessage) return;
-    const files = [];
-    const kind = ['imageMessage', 'videoMessage', 'documentMessage', 'audioMessage', 'stickerMessage'].find((k) => m[k]);
-    if (kind) {
-      try {
-        const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
-        const mt = m[kind];
-        let ext = (mt.fileName && path.extname(mt.fileName).slice(1)) ||
-          Object.keys(MIME).find((e) => MIME[e] === (mt.mimetype || '').split(';')[0] && e !== 'gif') || 'bin';
-        const f = path.join(mediaDir, (key.id || Date.now()) + '.' + ext.toLowerCase().replace(/[^a-z0-9]/g, ''));
-        fs.writeFileSync(f, buf);
-        files.push(path.resolve(f));
-      } catch (e) { log('media download failed', e && e.message); }
-    }
     const group = jid.endsWith('@g.us');
     const pn = await pnFor(jid, key.remoteJidAlt);
-    emit({
-      type: 'message', id: key.id || '', jid: pn || jid, alt: pn ? jid : (key.remoteJidAlt || ''), from: key.fromMe ? (sock.user && sock.user.id) || '' : (key.participant || jid),
-      name: msg.pushName || names.get(jid) || '', text: textOf(m), group, ts: toNum(msg.messageTimestamp) || Math.floor(Date.now() / 1000),
-      fromMe: !!key.fromMe, files,
+    const envelope = {
+      id: key.id || '', jid: pn || jid, alt: pn ? jid : (key.remoteJidAlt || ''), group, fromMe: !!key.fromMe
+    };
+    return gate.run(envelope, async () => {
+      if (quitting || !ready || !sock) return;
+      const m = normalizeMessageContent(msg.message);
+      if (!m || m.protocolMessage || m.reactionMessage || m.senderKeyDistributionMessage) return;
+      const files = [];
+      const kind = ['imageMessage', 'videoMessage', 'documentMessage', 'audioMessage', 'stickerMessage'].find(k => m[k]);
+      if (kind) {
+        try {
+          const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+          if (quitting || !ready) return;
+          const mt = m[kind];
+          const ext = (mt.fileName && path.extname(mt.fileName).slice(1)) ||
+            Object.keys(MIME).find(e => MIME[e] === (mt.mimetype || '').split(';')[0] && e !== 'gif') || 'bin';
+          const f = path.join(mediaDir, randomUUID() + '.' + ext.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12));
+          fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
+          fs.writeFileSync(f, buf, { flag: 'wx', mode: 0o600 });
+          files.push(path.resolve(f));
+        } catch (e) { log('media download failed', e && e.message); }
+      }
+      return {
+        from: key.fromMe ? (sock.user && sock.user.id) || '' : (key.participant || jid),
+        name: msg.pushName || names.get(jid) || '', text: textOf(m), ts: toNum(msg.messageTimestamp) || Math.floor(Date.now() / 1000),
+        files,
+      };
     });
   }
 
@@ -134,7 +192,7 @@ async function main(dataDir) {
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
     let version;
     try { version = (await fetchLatestBaileysVersion()).version; } catch (e) { log('version fetch failed, using default'); }
-    sock = makeWASocket({ auth: state, logger, version, browser: Browsers ? Browsers.macOS('Desktop') : undefined, syncFullHistory: false, markOnlineOnConnect: false });
+    sock = makeWASocket({ auth: state, logger, version, browser: Browsers ? Browsers.macOS('Desktop') : undefined, syncFullHistory: false, markOnlineOnConnect: false, emitOwnEvents: false });
     const mine = sock;
     sock.ev.on('creds.update', saveCreds);
     sock.ev.on('connection.update', (u) => {
@@ -142,7 +200,7 @@ async function main(dataDir) {
       if (u.qr) emit({ type: 'qr', data: u.qr });
       if (u.connection === 'open') { ready = true; retry = 0; emit({ type: 'ready', me: (sock.user && sock.user.id) || '' }); }
       if (u.connection === 'close') {
-        ready = false;
+        ready = false; gate.reset();
         if (quitting) return;
         const err = u.lastDisconnect && u.lastDisconnect.error;
         const code = err && err.output && err.output.statusCode;
@@ -190,13 +248,15 @@ async function main(dataDir) {
   }
 
   async function shutdown(code) {
-    quitting = true;
+    quitting = true; gate.reset();
     try { sock && sock.end(undefined); } catch (e) {}
     exit(code);
   }
 
   let q = Promise.resolve(); // serialize commands so quit waits for pending sends
-  lines((c) => { q = q.then(() => handle(c)).catch((e) => log('cmd error', e && e.message)); }, () => q.then(() => shutdown(0)));
+  lines((c) => {
+    if (c.cmd === 'authorize') return gate.answer(c);
+    q = q.then(() => handle(c)).catch((e) => log('cmd error', e && e.message)); }, () => q.then(() => shutdown(0)));
   async function handle(c) {
     if (c.cmd === 'quit') return shutdown(0);
     if (c.cmd === 'chats') {
@@ -211,7 +271,12 @@ async function main(dataDir) {
       return exit(0);
     }
     if (c.cmd === 'send' || c.cmd === 'sendFile') {
-      try { await doSend(c); emit({ type: 'sent', id: c.id || '', ok: true }); }
+      try {
+        const result = await doSend(c);
+        const messageID = result && result.key && result.key.id;
+        if (!messageID) throw new Error('No message ID returned. Check WhatsApp before retrying.');
+        emit({ type: 'sent', id: c.id || '', ok: true, messageID });
+      }
       catch (e) { emit({ type: 'sent', id: c.id || '', ok: false, error: String(e && e.message || e) }); }
     }
   }

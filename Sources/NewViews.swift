@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import AppKit
 
@@ -105,10 +106,13 @@ private let msgTime: (Date) -> String = { d in let f = DateFormatter(); f.dateFo
 struct SendView: View {
     let uin: String
     @ObservedObject var s = Store.shared
-    @State private var text: String
+    @ObservedObject private var draft: Delivery
     @State private var muted = !Attach.typeSound
     @State private var sz = Attach.sizeIndex
-    init(uin: String) { self.uin = uin; _text = State(initialValue: Store.shared.aiDrafts[uin] ?? "") }   // an AI draft (never sent by the app) is put into the edit box
+    init(uin: String) {
+        self.uin = uin
+        _draft = ObservedObject(wrappedValue: Delivery.forContact(uin))
+    }
     static let size = CGSize(width: 334, height: 173)
     var body: some View {
         let c = Store.shared.contact(uin) ?? Contact(name: "?", uin: uin)
@@ -120,32 +124,37 @@ struct SendView: View {
                     lbl(c.isWA ? "WhatsApp:" : "iMessage:", R(8, 20, 52, 14), bold: true); val(c.waJid.map(WAProtocol.number) ?? c.bridge ?? "", R(62, 17, 104, 18))
                     lbl("Nick:", R(172, 20, 28, 14), bold: true); val(c.name, R(202, 17, max(30, W - 202 - 30), 18))
                 } else {
-                    lbl("ICQ#:", R(8, 20, 34, 14), bold: true); val(c.uin, R(42, 17, 66, 18))
+                    lbl("ICQ#:", R(8, 20, 34, 14), bold: true); val(c.displayNumber, R(42, 17, 66, 18))
                     lbl("Nick:", R(114, 20, 28, 14), bold: true); val(c.name, R(144, 17, 62, 18))
                     lbl("EMail:", R(212, 20, 36, 14), bold: true); val(c.mailAddr ?? "", R(248, 17, max(30, W - 248 - 30), 18))
                 }
                 IconBtn(name: "m_email", w: 20, h: 22) { ICQ.mail(c) }.offset(x: W - 24, y: 15)
-                lbl(!(s.attachments[uin] ?? []).isEmpty ? "📎 \(s.attachments[uin]!.count) attached" : (s.aiDrafts[uin] != nil ? "AI draft:" : "Enter Message:"), R(4, 52, 94, 14)); lbl("Chars:", R(100, 52, 34, 14)); val(String(text.count), R(134, 49, 30, 18))
+                lbl(!(s.attachments[uin] ?? []).isEmpty ? "📎 \(s.attachments[uin]!.count) attached" : (s.aiDrafts[uin] != nil ? "AI draft:" : "Enter Message:"), R(4, 52, 94, 14)); lbl("Chars:", R(100, 52, 34, 14)); val(String(draft.text.count), R(134, 49, 30, 18))
                 SoundBtn(muted: $muted).offset(x: 170, y: 48)
                 IconBtn(name: "tool_3") { sz = (sz + 1) % 3; Attach.sizeIndex = sz }.offset(x: 196, y: 48)
-                IconBtn(name: "tool_4") { popMenu([":-)", ":-D", ";-)", ":-(", ":-P", ":-O", ":-/", "8-)", "<3"].map { e in MItem(e) { text += (text.isEmpty || text.hasSuffix(" ") ? "" : " ") + e } }) }.offset(x: 218, y: 48)
+                IconBtn(name: "tool_4") { popMenu([":-)", ":-D", ";-)", ":-(", ":-P", ":-O", ":-/", "8-)", "<3"].map { e in MItem(e) { draft.text += (draft.text.isEmpty || draft.text.hasSuffix(" ") ? "" : " ") + e } }) }.offset(x: 218, y: 48)
                 IconBtn(name: "tool_5") { comingSoon() }.offset(x: 240, y: 48)
                 PushBtn(label: "History") { ICQ.openArchive(uin) }.at(R(W - 60, 48, 58, 21))
-                REdit(text: $text, multiline: true, size: Attach.sizes[sz]).at(R(2, 72, W - 4, max(40, H - 72 - 28)))
-                Button { popMenu(Attach.moreItems(uin)) } label: { Pix(name: "more").frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.gray98) }.buttonStyle(PlainPush(isDefault: false)).at(R(2, H - 24, 52, 22))
-                PushBtn(label: "Cancel", isCancel: true) { WinMgr.shared.close("send" + uin) }.at(R(W - 146, H - 24, 70, 22))
-                PushBtn(label: "Send", isDefault: true) {
-                    let v = text.trimmingCharacters(in: .whitespacesAndNewlines), files = !(Store.shared.attachments[uin] ?? []).isEmpty; guard !v.isEmpty || files else { return }
-                    if !v.isEmpty { Store.shared.log(uin, "out", v) }
-                    Sound.play("msgsent"); WinMgr.shared.close("send" + uin)
-                    if !v.isEmpty { Store.shared.botReply(uin) }
-                    Store.shared.sendAttachments(uin); Store.shared.aiDrafts[uin] = nil
-                }.keyboardShortcut(.return, modifiers: .command).at(R(W - 72, H - 24, 70, 22))
-            }.frame(width: W, height: H, alignment: .topLeading).offset(y: 3)
+                let extra: CGFloat = draft.error == nil ? 0 : 18
+                REdit(text: $draft.text, multiline: true, size: Attach.sizes[sz]).at(R(2, 72, W - 4, max(32, H - 72 - 28 - extra)))
+                if let error = draft.error {
+                    Button { notice(error) } label: {
+                        Text(error).font(rf(11)).underline().foregroundColor(.red).lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }.buttonStyle(.plain).help(error).at(R(4, H - 44, W - 8, 17))
+                }
+                PushBtn(label: "More ▾") { popMenu(Attach.moreItems(uin)) }.at(R(2, H - 24, 52, 22))
+                PushBtn(label: "Cancel", isCancel: true) { draft.cancel(); WinMgr.shared.close("send" + uin) }.at(R(W - 146, H - 24, 70, 22))
+                PushBtn(label: draft.sending ? "Sending…" : "Send", isDefault: true) {
+                    draft.send { success in
+                        if success && !draft.canSend { WinMgr.shared.close("send" + uin) }
+                    }
+                }.disabled(!draft.canSend).keyboardShortcut(.return, modifiers: .command).at(R(W - 72, H - 24, 70, 22))
+            }.disabled(draft.sending).frame(width: W, height: H, alignment: .topLeading).offset(y: 3)
         }
-        .onChange(of: s.aiDrafts[uin]) { if let d = $0, text.isEmpty || Store.shared.regen.remove(uin) != nil { text = d } }   // the draft arrived after the window was opened
-        .onChange(of: text) { [text] new in
-            if new.count > 450 { self.text = String(new.prefix(450)); return }
+        .onAppear { draft.updateSuggestion() }
+        .onChange(of: s.aiDrafts[uin]) { _ in draft.updateSuggestion() }
+        .onChange(of: draft.text) { [text = draft.text] new in
             Sound.play(new.count >= text.count ? "msgtype" : "msgback")
         }
     }
@@ -155,7 +164,7 @@ struct IncomingView: View {
     @State private var textH: CGFloat = 0
     @State private var muted = !Attach.typeSound
     @State private var sz = Attach.sizeIndex
-    /// Messages being read in this window: they count as read as soon as the window takes them over (the envelope stops flashing).
+    /// Only the visible message is read. Closing before Read Next leaves the rest unread.
     @State private var queue: [Msg]
     init(uin: String) { self.uin = uin; _queue = State(initialValue: Store.shared.unread[uin] ?? []) }
     static let size = CGSize(width: 334, height: 223)
@@ -175,7 +184,7 @@ struct IncomingView: View {
                     lbl("Date:", R(166, 42, 30, 14), bold: true); val(m.map { msgDate($0.t) } ?? "", R(198, 38, 54, 18))
                     lbl("Time:", R(256, 42, 30, 14), bold: true); val(m.map { msgTime($0.t) } ?? "", R(288, 38, max(36, W - 288 - 4), 18))
                 } else {
-                    lbl("ICQ#:", R(6, 42, 34, 14), bold: true); Pix(name: "contact", w: 16).offset(x: 42, y: 40); val(c.uin, R(62, 38, 62, 18))
+                    lbl("ICQ#:", R(6, 42, 34, 14), bold: true); Pix(name: "contact", w: 16).offset(x: 42, y: 40); val(c.displayNumber, R(62, 38, 62, 18))
                     lbl("Date:", R(130, 42, 30, 14), bold: true); val(m.map { msgDate($0.t) } ?? "", R(162, 38, 56, 18))
                     lbl("Time:", R(224, 42, 30, 14), bold: true); val(m.map { msgTime($0.t) } ?? "", R(256, 38, 50, 18))
                 }
@@ -197,18 +206,30 @@ struct IncomingView: View {
                     if needsBar { VScrollBar(h: mh).offset(x: W - 4 - 17, y: 0) }   // scroll bar only when the text does not fit
                 }.overlay(Bevel(raised: false)).at(R(2, 92, W - 4, mh))
                 etched("Response Action", R(0, H - 64, W, 38))
-                PushBtn(label: "Reply", isDefault: true) { pop(); WinMgr.shared.close(id); ICQ.openSend(uin) }.at(R(8, H - 52, 66, 21))
+                PushBtn(label: "Reply", isDefault: true) { WinMgr.shared.close(id); ICQ.openSend(uin) }.at(R(8, H - 52, 66, 21))
                 PushBtn(label: "Forward") { ICQ.forward(m?.text ?? "", files: m?.files ?? [], from: uin) }.at(R(80, H - 52, 66, 21))
                 PushBtn(label: "Request Chat") { ICQ.requestChat(uin) }.at(R(W - 102, H - 52, 94, 21))
                 PushBtn(label: "More Functions") { popMenu(Attach.moreItems(uin, openSend: true) + [NSMenuItem.separator(), MItem("Message Archive") { ICQ.openArchive(uin) }]) }.at(R(2, H - 24, 104, 22))
-                PushBtn(label: "Close", isCancel: true) { pop(); WinMgr.shared.close(id) }.at(R(W - 146, H - 24, 64, 22))
+                PushBtn(label: "Close", isCancel: true) { WinMgr.shared.close(id) }.at(R(W - 146, H - 24, 64, 22))
                 PushBtn(label: "Read Next") { pop(); WinMgr.shared.setTitle(id, IncomingView.title(max(0, q.count - 1))) }.disabled(q.count < 2).at(R(W - 78, H - 24, 76, 22))
             }.frame(width: W, height: H, alignment: .topLeading).offset(y: 3)
         }
-        .onAppear { if s.unread[uin] != nil { s.unread[uin] = nil; ICQ.refreshTray() } }
-        .onChange(of: s.unread[uin]?.count ?? 0) { n in      // more messages arrived while the window is open
-            guard n > 0, let more = s.unread[uin] else { return }
-            queue += more; s.unread[uin] = nil; ICQ.refreshTray(); WinMgr.shared.setTitle(id, IncomingView.title(queue.count))
+        .onAppear { markVisible() }
+        .onReceive(VisibleChat.changes) { _ in markVisible() }
+        .onChange(of: queue.first?.id) { _ in markVisible() }
+        .onChange(of: s.unread[uin]?.last?.id) { _ in
+            let seen = Set(queue.map(\.id))
+            let next = (s.unread[uin] ?? []).filter { !seen.contains($0.id) }
+            guard !next.isEmpty else { return }
+            queue += next
+            WinMgr.shared.setTitle(id, IncomingView.title(queue.count))
         }
+    }
+    private func markVisible() {
+        guard VisibleChat.isActive("in" + uin), let first = queue.first,
+              let unread = s.unread[uin], unread.contains(where: { $0.id == first.id }) else { return }
+        let remaining = unread.filter { $0.id != first.id }
+        s.unread[uin] = remaining.isEmpty ? nil : remaining
+        ICQ.refreshTray()
     }
 }

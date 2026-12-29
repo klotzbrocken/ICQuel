@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import AppKit
 
@@ -11,18 +12,21 @@ struct HistoryText: View {
     var body: some View {
         let name = s.contact(uin)?.name ?? "?"
         Sunken {
-            ScrollViewReader { p in
-                ScrollView { VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array((s.history[uin] ?? []).suffix(30).enumerated()), id: \.offset) { _, m in
+            Transcript(uin: uin, archive: true) { messages in
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(messages) { m in
                         VStack(alignment: .leading, spacing: 0) {
-                            Text("\(m.dir == "in" ? name : s.nick) (\(stamp(m.t))):").font(rf(bold: true)); if !m.text.isEmpty { Text(m.text) }; if let f = m.files, !f.isEmpty { AttachList(files: f, maxW: 200) }
+                            Text("\(m.dir == "in" ? name : s.nick) (\(stamp(m.t))):").font(rf(bold: true))
+                            if !m.text.isEmpty { Text(m.text) }
+                            if let files = m.files, !files.isEmpty { AttachList(files: files, maxW: 200) }
                         }
                     }
-                    if s.showReceipts, s.history[uin]?.last?.dir == "out", let r = s.receipts[uin] { Text(r).font(rf(10)).foregroundColor(.hint).frame(maxWidth: .infinity, alignment: .trailing) }
-                    Color.clear.frame(height: 1).id("end")
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(4) }
-                .onAppear { p.scrollTo("end") }.onChange(of: s.history[uin]?.count) { _ in p.scrollTo("end") }
-            }
+                    if s.showReceipts, messages.last?.id == s.history[uin]?.last?.id, messages.last?.dir == "out",
+                       let receipt = s.receipts[uin] {
+                        Text(receipt).font(rf(10)).foregroundColor(.hint).frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+            }.id(uin)
         }
     }
 }
@@ -31,7 +35,7 @@ struct ContactHeader: View {
     var body: some View {
         HStack(spacing: 8) {
             Pix(name: s.online.contains(c.uin) ? "online" : "offline", w: 32)
-            VStack(alignment: .leading) { Text(c.name).font(rf(bold: true)); Text("ICQ#: \(c.uin)") }
+            VStack(alignment: .leading) { Text(c.name).font(rf(bold: true)); Text("ICQ#: \(c.displayNumber)") }
             Spacer()
         }
     }
@@ -81,13 +85,12 @@ struct PrefsView: View {
     @State private var mins = String(Store.shared.minutes)
     @State private var first = Store.shared.demoFirst
     @State private var autoAway = Store.shared.autoAway
-    @State private var draftIM = Store.shared.aiDraftIMessage
     @State private var autoAddIM = Store.shared.bridgeAutoAdd
     @State private var replyText = Store.shared.autoReplyText
     @State private var autoMin = String(Store.shared.autoAwayMin)
     @State private var autoDND = Store.shared.autoAwayDND
-    @State private var key = Store.shared.apiKey
-    @State private var ai = Store.shared.aiEnabled
+    @State private var keyEdit: String?
+    @State private var editingProvider = Store.shared.aiProvider
     @State private var showKey = false
     @State private var newName = ""
     @State private var model = Store.shared.apiModel
@@ -124,18 +127,56 @@ struct PrefsView: View {
     static let pages = ["My Details", "Contact List", "Incoming", "Messages", "Sounds", "Privacy", "AI Chat", "Main Window", "Bridge"]
     var body: some View {
         (Theme.isModern ? AnyView(modernBody) : AnyView(classicBody))
-            .onAppear { if !s.keyLoaded { s.loadKeyAsync { s.refreshModels() } } else if s.modelList[s.aiProvider.rawValue] == nil { s.refreshModels() }; fda = Bridge.checkAccess() == .ok ? "granted" : "not granted yet" }
+            .onAppear { prepareAITab(tab); fda = Bridge.checkAccess() == .ok ? "granted" : "not granted yet" }
+            .onChange(of: keyEdit) { _ in schedule() }
             .onChange(of: stateKey) { _ in schedule() }
             #if DEBUG
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ICQDebugTheme"))) { if let t = $0.object as? String { themeChoice = t } }
             #endif
-            .onChange(of: s.aiProvider) { _ in key = ""; model = s.apiModel; s.refreshModels() }
             .onDisappear { pending?.cancel(); if !skipApply { apply() } }
-            .onChange(of: tab) { t in if !Theme.isModern { WinMgr.shared.resize("prefs", PrefsView.width(t), PrefsView.height(t)) } }
-            .onChange(of: s.apiKey) { if key.isEmpty { key = $0 } }
+            .onChange(of: tab) { t in prepareAITab(t); if !Theme.isModern { WinMgr.shared.resize("prefs", PrefsView.width(t), PrefsView.height(t)) } }
     }
+    private func prepareAITab(_ tab: Int) {
+        if tab == 5 { s.loadKeyAsync { _ in } }
+        if tab == 6, s.modelList[s.aiProvider.rawValue] == nil { s.refreshModels() }
+    }
+
+    /// The field belongs to its provider. Loading a key is never itself an edit.
+    private var keyField: Binding<String> {
+        let provider = s.aiProvider
+        return Binding(get: { provider == s.aiProvider ? (keyEdit ?? s.apiKey) : "" }, set: {
+            guard provider == s.aiProvider, editingProvider == provider else { return }
+            keyEdit = $0
+        })
+    }
+
+    private func applyAIFields(refresh: Bool) {
+        guard editingProvider == s.aiProvider else { return }
+        if let keyEdit {
+            let key = keyEdit.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.apiKey != key || s.aiKeys[editingProvider] == nil {
+                s.apiKey = key
+                if refresh { s.refreshModels() }
+            }
+            self.keyEdit = nil
+        }
+        let id = s.aiProvider == .anthropic ? AIChat.normalizeModel(model) : model.trimmingCharacters(in: .whitespaces)
+        if !id.isEmpty { s.apiModel = id }
+        if model != s.apiModel { model = s.apiModel }
+    }
+
+    private func chooseProvider(_ provider: AIProvider) {
+        guard provider != s.aiProvider else { return }
+        applyAIFields(refresh: false)
+        keyEdit = nil
+        showKey = false
+        editingProvider = provider
+        s.switchProvider(provider)
+        model = s.apiModel
+    }
+
     /// Everything the user can change on the pages: any change is applied after a short pause (no OK / Apply).
-    var stateKey: String { [nick, uin, "\(sounds)", "\(enabled)", "\(mode)", mins, "\(first)", "\(autoAway)", "\(draftIM)", "\(autoAddIM)", replyText, autoMin, "\(autoDND)", key, "\(ai)", model, "\(bridgeOn)", appNameDraft, "\(opts)", "\(botInit)", botMinS, botMaxS, themeChoice, "\(scaleChoice)"].joined(separator: "\u{1}") }
+    var stateKey: String { [nick, uin, "\(sounds)", "\(enabled)", "\(mode)", mins, "\(first)", "\(autoAway)", "\(autoAddIM)", replyText, autoMin, "\(autoDND)", model, "\(bridgeOn)", appNameDraft, "\(opts)", "\(botInit)", botMinS, botMaxS, themeChoice, "\(scaleChoice)"].joined(separator: "\u{1}") }
     func schedule() {
         pending?.cancel()
         guard !PrefsView.relayouting else { return }
@@ -232,7 +273,7 @@ struct PrefsView: View {
             Text("Name list:")
             Sunken { ScrollView { VStack(spacing: 0) {
                 ForEach(s.contacts) { c in
-                    HStack(spacing: 4) { Pix(name: "online", w: 16); Text("\(c.name)  (\(c.uin))").foregroundColor(s.selected == c.uin ? .white : Color.ink); Spacer() }
+                    HStack(spacing: 4) { Pix(name: "online", w: 16); Text("\(c.name)  (\(c.displayNumber))").foregroundColor(s.selected == c.uin ? .white : Color.ink); Spacer() }
                         .padding(.horizontal, 4).frame(height: 18).background(s.selected == c.uin ? Color.navy : Color.clear)
                         .contentShape(Rectangle()).onTapGesture { s.selected = c.uin }
                 }
@@ -268,7 +309,7 @@ struct PrefsView: View {
             }.padding(.vertical, 3) } }.frame(height: 330)
         case 5:
             RGroup(title: "Reading messages and attachments (Full Disk Access)") {
-                note("ICQuel reads the Messages database and its attachment folder read-only. macOS only allows this with Full Disk Access. Only the conversations you import are shown; nothing is copied anywhere or sent to a server.")
+                note("Full Disk Access allows read-only checks of Messages metadata. ICQuel saves texts and attachment paths for imported or automatically added iMessage chats.")
                 Text("Status: " + (fda.isEmpty ? "…" : fda)).foregroundColor(.hint)
                 HStack {
                     RButton(title: "1. Full Disk Access…", minWidth: 130) { _ = Bridge.checkAccess(); Bridge.openPrivacySettings() }
@@ -289,7 +330,7 @@ struct PrefsView: View {
                 RCheck(title: "Show group chats (import them from Messages)", on: Binding(get: { s.showGroups }, set: { s.showGroups = $0; s.save() }))
                 note("Group messages appear in the group's own chat, never inside a person's chat. Auto-reply and AI drafts never run in groups.")
                 RCheck(title: "Show delivered / read status under my last message", on: Binding(get: { s.showReceipts }, set: { s.showReceipts = $0; s.save() })).padding(.top, 4)
-                note("Read from the Messages database on this Mac; nobody is told anything.")
+                note("Requires an exact message ID and recipient from Messages. Direct AppleScript sends have no receipt.")
             }.padding(.top, 6)
             RGroup(title: "WhatsApp") {
                 note("WhatsApp is switched on and managed in Preferences > Bridge (experimental, unofficial: WhatsApp may block accounts that use it).")
@@ -297,60 +338,88 @@ struct PrefsView: View {
             RGroup(title: "AI service and key") {
                 HStack(spacing: 6) {
                     Text("Service:")
-                    RButton(title: s.aiProvider.title + "   \u{25BE}", minWidth: 190) { popRMenu(AIProvider.allCases.map { p in RMItem(title: p.title, checked: s.aiProvider == p, fn: { s.switchProvider(p) }) }) }
+                    RButton(title: s.aiProvider.title + "   \u{25BE}", minWidth: 190) { popRMenu(AIProvider.allCases.map { p in RMItem(title: p.title, checked: s.aiProvider == p, fn: { chooseProvider(p) }) }) }
                 }
-                RField(placeholder: s.aiProvider.keyPlaceholder, text: $key, secure: !showKey).padding(.top, 4)
+                RField(placeholder: s.aiProvider.keyPlaceholder, text: keyField, secure: !showKey).id(s.aiProvider).padding(.top, 4)
                 RCheck(title: "Show key", on: $showKey).padding(.top, 2)
                 if !s.keyStatus.isEmpty { note(s.keyStatus) }
                 note("The key is stored in your macOS Keychain. Text leaves your Mac only when you use a chatbot or one of the AI features below, and only goes to the service you picked.")
             }.padding(.top, 6)
             RGroup(title: "AI features that read your chats") {
-                RCheck(title: "Prepare replies to iMessages (AI draft, never sent)", on: Binding(get: { draftIM }, set: { v in
-                    if !v { draftIM = false; return }
-                    retroBox("Prepare iMessage replies?", "When a real iMessage arrives, the text of that chat (the latest messages) is sent to the Anthropic API with your key, and the AI writes a reply DRAFT. The draft only appears in the reply window; nothing is ever sent to your contact unless you press Send yourself.\n\nDo you really want this?", icon: "question32", buttons: ["Yes, enable", "Cancel"]) { if $0 == 0 { draftIM = true } }
+                RCheck(title: "Only use Apple Intelligence on this Mac for drafts, summaries and automatic replies",
+                       on: Binding(get: { s.aiLocal }, set: { s.setLocalHelpers($0) }))
+                if !LocalAI.available {
+                    note("Apple Intelligence is unavailable (\(LocalAI.status)). On-device requests will pause until it is available.")
+                }
+                RCheck(title: "Prepare replies to one-to-one iMessages for my review", on: Binding(get: { s.aiDraftIMessage }, set: { v in
+                    if !v { s.aiDraftIMessage = false; s.aiDrafts.removeAll(); s.save(); return }
+                    s.confirmHelper("Prepare iMessage replies?", "Use the latest messages in each enabled one-to-one iMessage conversation to prepare a draft when a message arrives. You review and send it yourself.") {
+                        s.aiDraftIMessage = true; s.save()
+                    }
                 }))
-                Text("Only for iMessage contacts. You always review and send the text yourself.").foregroundColor(.hint)
                 RCheck(title: "Summarize what I missed when I am back (Away / DND ends)", on: Binding(get: { s.aiSummary }, set: { v in
                     if !v { s.aiSummary = false; s.save(); return }
-                    retroBox("Summarize missed messages?", s.aiLocal ? "When your Away / DND status ends, the AI writes one line per unread iMessage chat. This runs on your Mac." : "When your Away / DND status ends, the unread iMessages are sent to the Anthropic API with your key and the AI writes one line per chat.\n\nDo you really want this?", icon: "question32", buttons: ["Yes, enable", "Cancel"]) { if $0 == 0 { s.aiSummary = true; s.save() } }
+                    s.confirmHelper("Summarize missed messages?", "Summarize unread iMessages in enabled chats, including visible iMessage groups, when a quiet status ends.") {
+                        s.aiSummary = true; s.save()
+                    }
                 }))
-                if LocalAI.available {
-                    RCheck(title: "Use Apple's on-device model for drafts, translation, summaries and auto-replies (private, no API key)", on: Binding(get: { s.aiLocal }, set: { s.aiLocal = $0; AIChat.useLocal = $0; s.save() }))
-                } else {
-                    Text("On-device model (Apple Intelligence): not available on this Mac yet (\(LocalAI.status)).").foregroundColor(.hint).fixedSize(horizontal: false, vertical: true)
-                }
-                note("Chatbots only see their own conversation. Drafts and summaries are never sent to a contact. These features need AI Chat to be enabled.")
+                note("These features require AI Chat. Chatbots use the selected cloud provider and only see their own conversation.")
+                if !s.helperStatus.isEmpty { note(s.helperStatus) }
             }.padding(.top, 6)
             RGroup(title: "Automatic reply while I am away") {
                 RCheck(title: "Reply automatically to iMessages while my status is Away, N/A, Occupied or DND", on: Binding(get: { s.autoReplyOn }, set: { v in
                     if !v { s.autoReplyOn = false; s.save(); return }
-                    retroBox("Send automatic replies?", "While your status is Away, N/A, Occupied or Do Not Disturb, ICQuel sends the reply text below by iMessage, in your name, to contacts that you marked with \"Allow auto-reply\" (right-click a contact > Edit Contact). One reply per contact every 6 hours, only in one-to-one iMessage chats.\n\nDo you really want ICQuel to send messages on its own?", icon: "question32", buttons: ["Yes, enable", "Cancel"]) { if $0 == 0 { s.autoReplyOn = true; s.save() } }
+                    let useAI = s.autoReplyAI, target = s.helperTarget
+                    let source = useAI ? "AI writes the reply. " + s.helperDestination : "ICQuel uses your status message or the reply text below."
+                    let detail = "While you are Away, N/A, Occupied or on Do Not Disturb, ICQuel sends a reply on your behalf without review. This applies only to allowed one-to-one iMessage contacts, at most once per contact in six hours.\n\n" + source
+                    retroBox("Send automatic replies?", detail, icon: "question32", buttons: ["Enable", "Cancel"]) {
+                        guard $0 == 0, useAI == s.autoReplyAI, !useAI || target == s.helperTarget else { return }
+                        s.autoReplyOn = true
+                        s.save()
+                    }
                 }))
                 Text("Reply text:"); RText(text: $replyText).frame(height: 44)
-                if s.aiEnabled { RCheck(title: "Let the AI write the reply (it only says that I cannot answer now)", on: Binding(get: { s.autoReplyAI }, set: { s.autoReplyAI = $0; s.save() })) }
+                if s.aiEnabled || s.autoReplyAI {
+                    RCheck(title: "Let AI write my automatic reply", on: Binding(get: { s.autoReplyAI }, set: { enabled in
+                        if !enabled { s.autoReplyAI = false; s.save(); return }
+                        s.confirmHelper("Generate automatic replies?", "Process the incoming iMessage, names and away status to write a short reply. When automatic replies are enabled, allowed contacts receive it without your review.") {
+                            s.autoReplyAI = true; s.save()
+                        }
+                    }))
+                }
+                ForEach(s.heldAutoReplies.sorted(), id: \.self) { id in
+                    RButton(title: "Resume replies to " + (s.contact(id)?.name ?? id) + "…") {
+                        confirm("Resume automatic replies?", "The last handoff was uncertain. Check Messages before resuming replies to new iMessages.") {
+                            s.heldAutoReplies.remove(id); s.save()
+                        }
+                    }
+                }
                 Text("Nobody gets a reply unless you ticked \"Allow auto-reply\" for that contact.").foregroundColor(.hint).fixedSize(horizontal: false, vertical: true)
             }.padding(.top, 4)
             RGroup(title: "Other network use") {
-                note("The GIF search sends your search words to Giphy. Update checks contact GitHub (Sparkle). Nothing else connects to the internet.")
+                note("GIF search contacts GIPHY. Update checks use GitHub. Enabling WhatsApp connects to WhatsApp and downloads Node.js once if needed.")
             }.padding(.top, 6)
         case 8:
-            RCheck(title: "Enable the Messages bridge (iMessage through the Messages app of this Mac)", on: $bridgeOn)
+            RCheck(title: "Enable the Messages bridge (iMessage through the Messages app of this Mac)", on: Binding(get: { bridgeOn }, set: {
+                bridgeOn = $0
+                if !$0 { s.bridgeEnabled = false; s.stopBridge(); s.save() }
+            }))
             Text("Status: " + (bridgeOn ? s.bridgeStatus : "Off")).foregroundColor(.hint).padding(.top, 2)
             RCheck(title: "Also show new iMessages from people I have not imported yet (adds them as contacts)", on: $autoAddIM)
-            Text("Off by default: then only the conversations you import are read.").foregroundColor(.hint)
-            note("Permissions (Full Disk Access, Messages control) are in Preferences > Privacy. Only the contacts listed below are read; nothing else is read, stored or sent.")
+            Text("Off by default. Only imported chats provide message text and attachments.").foregroundColor(.hint)
+            note("Polling checks sender and chat IDs. Import previews show names, addresses and dates. Manage permissions in Preferences > Privacy.")
             RButton(title: "Import from Messages…", minWidth: 170) { ICQ.openMessagesImport() }.padding(.top, 2)
             RGroup(title: "WhatsApp (experimental)") {
-                note("Links ICQuel like WhatsApp Web, through an open-source library. WhatsApp offers no official way to do this for a personal account and may block accounts that use unofficial clients; a second phone number is safer. Only chats you import are shown, all others are ignored. Nothing is ever sent automatically.")
+                note("Links ICQuel like WhatsApp Web, through an open-source library. WhatsApp offers no official way to do this for a personal account and may block accounts that use unofficial clients; a second phone number is safer. The helper checks chat IDs with ICQuel before downloading media.")
                 RCheck(title: "Use WhatsApp", on: Binding(get: { s.waEnabled }, set: { v in
                     if !v { WABridge.shared.stop(); s.waEnabled = false; s.save(); return }
                     retroBox("Use WhatsApp (experimental)?", "ICQuel will connect to WhatsApp like WhatsApp Web, in your name. This is unofficial and WhatsApp may block the account. A second number is safer.\n\nYou link it once by scanning a QR code in WhatsApp > Linked devices. ICQuel downloads the Node.js runtime once from nodejs.org (about 45 MB).\n\nDo you want to continue?", icon: "question32", buttons: ["Yes, enable", "Cancel"]) { if $0 == 0 { s.waEnabled = true; s.save(); WABridge.shared.start(userInitiated: true) } }
                 }))
                 if s.waEnabled {
                     RCheck(title: "Also add new WhatsApp senders automatically (1:1 chats only)", on: Binding(get: { s.waAutoAdd }, set: { s.waAutoAdd = $0; s.save() })).padding(.top, 2)
-                    note("Off: only chats you import are shown, everything else is dropped. Messages from imported chats arrive by themselves while ICQuel is running; you do not import again.")
+                    note("When off, only imported chats are allowed. Groups always require manual import.")
                 }
-                if s.waEnabled, !wa.ignored.isEmpty { note("Last message from a chat that is not in your list: \(wa.ignored). Use \u{201C}Import chats…\u{201D} to add it, or switch on the automatic adding above.") }
+                if s.waEnabled, !wa.ignored.isEmpty { note("Skipped unknown or ambiguous WhatsApp chat \(wa.ignored). Import it once or remove duplicate entries.") }
                 if s.waEnabled { Text("Status: " + wa.statusText).foregroundColor(.hint).fixedSize(horizontal: false, vertical: true) }
                 if let q = wa.qr { Image(nsImage: q).interpolation(.none).resizable().frame(width: 190, height: 190).padding(.vertical, 4) }
                 if s.waEnabled {
@@ -371,11 +440,25 @@ struct PrefsView: View {
                 HStack {
                     RField(placeholder: "Name", text: $bridgeName).frame(width: 110)
                     RField(placeholder: "Phone number or e-mail", text: $bridgeHandle)
-                    RButton(title: "Add", minWidth: 50) { if s.addBridgeContact(bridgeName, handle: bridgeHandle) != nil { bridgeName = ""; bridgeHandle = "" } }
+                    RButton(title: "Add", minWidth: 50) {
+                        if s.addBridgeContact(bridgeName, handle: bridgeHandle) != nil { bridgeName = ""; bridgeHandle = "" }
+                        else { notice("Enter a name and a unique iMessage address. Use the complete phone number including country code or an email address.") }
+                    }
                     RButton(title: "Remove", minWidth: 60) { if let u = bridgeSel { s.remove(u); bridgeSel = nil } }
                 }
             }.padding(.top, 6)
         case 7:
+            if Theme.isXP {
+                RGroup(title: "Messenger window") {
+                    RCheck(title: "Show the shortcuts on the left", on: $opts.tabs)
+                    RCheck(title: "Show contact search", on: $opts.search)
+                    RCheck(title: "Keep the window on top of other windows", on: $opts.alwaysOnTop)
+                    RCheck(title: "Show offline contacts", on: $opts.showOffline)
+                    RCheck(title: "Show the iMessage group", on: $opts.showIMessage)
+                    RCheck(title: "Hide demo contacts", on: Binding(get: { s.hideDemo }, set: { s.hideDemo = $0; s.save() }))
+                }
+                Text("These options are shared with the other classic themes. Use the Contacts menu to change the sort order.").foregroundColor(.hint)
+            } else {
             HStack(spacing: 6) {
                 Text("Settings for theme:")
                 RButton(title: (optModern ? "Modern Mac" : "Retro") + "   ▾", minWidth: 140) { popRMenu([RMItem(title: "Retro", checked: !optModern, fn: { optModern = false }), RMItem(title: "Modern Mac", checked: optModern, fn: { optModern = true })]) }
@@ -411,6 +494,7 @@ struct PrefsView: View {
                 }.padding(.top, 6)
             }
             Text("Each theme keeps its own main-window settings. Pick a theme above to edit its options.").foregroundColor(.hint).padding(.top, 4)
+            }
         default:
             RGroup(title: "AI service") {
                 Text("Service: " + s.aiProvider.title + "  (change it and set the key in Preferences > Privacy)").foregroundColor(.hint).fixedSize(horizontal: false, vertical: true)
@@ -422,7 +506,11 @@ struct PrefsView: View {
                 }.padding(.top, 4)
                 if !s.keyStatus.isEmpty { Text(s.keyStatus).foregroundColor(.hint).fixedSize(horizontal: false, vertical: true) }
             }
-            RCheck(title: "Enable real chats with the AI", on: $ai)
+            RCheck(title: "Enable real chats with the AI", on: Binding(get: { s.aiEnabled }, set: {
+                s.aiEnabled = $0
+                if !$0 { s.aiDrafts.removeAll() }
+                s.save()
+            }))
             Text("Off = chatbots answer with sample messages (no network).\nOn = replies come from the AI service using your key.").foregroundColor(.hint).padding(.top, 2)
             Text("Note: by default chatbots play a chat friend and do not announce that they are an AI. They are still AI chatbots; tick \"Act as a normal AI assistant\" on a bot for answers that say so.").foregroundColor(.hint).fixedSize(horizontal: false, vertical: true).padding(.top, 2)
             RGroup(title: "AI Chatbots") {
@@ -450,7 +538,12 @@ struct PrefsView: View {
         let p = NSOpenPanel(); p.canChooseFiles = true; p.canChooseDirectories = true; p.allowsMultipleSelection = false
         p.message = "Choose a theme folder or .zip (it must contain theme.json)"
         guard p.runModal() == .OK, let u = p.url else { return }
-        do { let t = try Assets.importPack(from: u); themeChoice = "pack:" + t.id; themeMsg = "Imported “\(t.name)”. Press OK to apply it."; AppDelegate.rebuildMenu() }
+        do {
+            let t = try Assets.importPack(from: u)
+            themeChoice = "pack:" + t.id
+            themeMsg = "Imported “\(t.name)”."
+            AppDelegate.rebuildMenu()
+        }
         catch { themeMsg = error.localizedDescription }
     }
     func addName() { if s.add(newName) != nil { newName = "" } }
@@ -459,19 +552,22 @@ struct PrefsView: View {
         let schedChanged = s.freqEnabled != enabled || s.freqMode != mode || s.minutes != max(1, Int(mins) ?? s.minutes) || s.demoFirst != first
         s.nick = nick.trimmingCharacters(in: .whitespaces).isEmpty ? s.nick : nick.trimmingCharacters(in: .whitespaces)
         s.uin = uin.trimmingCharacters(in: .whitespaces).isEmpty ? s.uin : uin.trimmingCharacters(in: .whitespaces)
-        s.sounds = sounds; s.freqEnabled = enabled; s.freqMode = mode; s.minutes = max(1, Int(mins) ?? s.minutes); s.demoFirst = first; s.aiDraftIMessage = draftIM && ai; s.autoReplyText = replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? s.autoReplyText : replyText; s.bridgeAutoAdd = autoAddIM; s.autoAway = autoAway; s.autoAwayMin = max(1, Int(autoMin) ?? s.autoAwayMin); s.autoAwayDND = autoDND
+        s.sounds = sounds; s.freqEnabled = enabled; s.freqMode = mode; s.minutes = max(1, Int(mins) ?? s.minutes); s.demoFirst = first; s.autoReplyText = replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? s.autoReplyText : replyText; s.bridgeAutoAdd = autoAddIM; s.autoAway = autoAway; s.autoAwayMin = max(1, Int(autoMin) ?? s.autoAwayMin); s.autoAwayDND = autoDND
         // Theme, size and name rebuild every window. Only what THIS view changed is applied (never a stale value), and only one rebuild at a time.
         func rebuildWindows() {
             PrefsView.relayouting = true; skipApply = true; pending?.cancel()
             DispatchQueue.main.async { ICQ.relayout(); DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { PrefsView.relayouting = false } }
         }
-        if rebuild, themeChoice != appliedTheme, themeChoice != Assets.currentChoiceId() { appliedTheme = themeChoice; Assets.select(themeChoice); s.save(); rebuildWindows() }
+        if rebuild, themeChoice != appliedTheme, themeChoice != Assets.currentChoiceId() { appliedTheme = themeChoice; Assets.select(themeChoice); AppDelegate.rebuildMenu(); s.save(); rebuildWindows() }
         else if rebuild, scaleChoice != appliedScale, UI.scale != scaleChoice { appliedScale = scaleChoice; UI.scale = scaleChoice; s.save(); rebuildWindows() }
         let nm = appNameDraft.trimmingCharacters(in: .whitespaces)
         if rebuild, nm != appliedName, nm != s.appName { appliedName = nm; s.appName = nm.isEmpty ? "ICQuel" : nm; s.save(); AppDelegate.rebuildMenu() }
         if bridgeOn != s.bridgeEnabled { s.bridgeEnabled = bridgeOn; s.save(); s.startBridge() }
         if s.opts != opts { s.opts = opts; ICQ.applyMainOptions() }
-        if (s.keyLoaded || !key.isEmpty) && s.apiKey != key { s.apiKey = key; s.refreshModels() }; s.aiEnabled = ai; s.botInit = botInit; s.botMin = max(1, Int(botMinS) ?? s.botMin); s.botMax = max(s.botMin, Int(botMaxS) ?? s.botMax); let m = s.aiProvider == .anthropic ? AIChat.normalizeModel(model) : model.trimmingCharacters(in: .whitespaces); if !m.isEmpty { s.apiModel = m }; if model != s.apiModel { model = s.apiModel }; s.save(); if schedChanged { s.resetSched() }
+        applyAIFields(refresh: true)
+        s.botInit = botInit; s.botMin = max(1, Int(botMinS) ?? s.botMin); s.botMax = max(s.botMin, Int(botMaxS) ?? s.botMax)
+        s.save()
+        if schedChanged { s.resetSched() }
     }
 }
 

@@ -8,18 +8,48 @@ import UniformTypeIdentifiers
 /// Debug builds only: `ICQ_SELFTEST=1 <app>/Contents/MacOS/ICQuel` (tools/test.sh) runs these checks against the real code, prints a summary and exits non-zero on any failure.
 enum SelfTest {
     static var failures = 0, checks = 0
-    static func check(_ ok: Bool, _ what: String, line: Int = #line) {
+    static func check(_ ok: Bool, _ what: String, file: String = #fileID, line: Int = #line) {
         checks += 1
-        if !ok { failures += 1; print("FAIL (SelfTest.swift:\(line)): \(what)") }
+        if !ok { failures += 1; print("FAIL (\(file):\(line)): \(what)") }
     }
     static func run() {
-        bridge(); options(); autoReply(); ai(); giphy(); chatDB(); features(); whatsapp(); persistence()
+        try! FileManager.default.createDirectory(at: Persist.dir, withIntermediateDirectories: true)
+        bridge(); options(); autoReply(); ai(); giphy(); chatDB(); features(); whatsapp(); persistence(); messenger(); Delivery.selfTest()
+        AIRegression.run(); BridgeRegression.run(); StorageRegression.run()
+        XPGames.selfTest(); XPInk.selfTest()
         print("selftest: \(checks) checks, \(failures) failed")
         exit(failures == 0 ? 0 : 1)
     }
 
+    static func messenger() {
+        check(Assets.choices().contains { $0.id == "xp" }, "Messenger is a built-in theme")
+        check(Status.allCases.allSatisfy { !($0.xpLabel.isEmpty) && Assets.resource("img", "xp_" + $0.xpIcon + ".png") != nil }, "all XP status icons are bundled")
+        check(["xp_message", "xp_startup", "xp_nudge"].allSatisfy { Assets.resource("sounds", $0 + ".wav") != nil }, "all XP sounds are bundled")
+        check(XP.pictures.allSatisfy { Assets.resource("img", "xp_" + $0.0 + ".png") != nil }, "all XP pictures are bundled")
+        let s = Store.shared, old = (s.contacts, s.online, s.opts, s.hideDemo, s.status)
+        defer { (s.contacts, s.online, s.opts, s.hideDemo, s.status) = old }
+        s.contacts = [Contact(name: "Alpha", uin: "1"), Contact(name: "Beta", uin: "2"), Contact(name: "Cara", uin: "3", bridge: "im"), Contact(name: "Dan", uin: "4", bridge: "wa:j"), Contact(name: "Pixel", uin: "5", persona: "AI")]
+        s.online = ["2"]; s.status = .online; s.opts = MainOpts(); s.hideDemo = false
+        let groups = XPGroup.sections(s, query: "")
+        check(groups.map(\.id) == ["Online", "iMessage", "WhatsApp", "AI Chatbots", "Offline"] && groups.last?.contacts.first?.uin == "1", "XP sections and offline status")
+        check(XPGroup.sections(s, query: " BEt ").first?.contacts.first?.uin == "2", "XP search ignores case and whitespace")
+        check(XPGroup.sections(s, query: "", byName: true).first?.contacts.map(\.uin) == ["1", "2", "3", "4", "5"], "XP alphabetical order")
+        s.opts.showIMessage = false; s.opts.showOffline = false
+        check(XPGroup.sections(s, query: "").map(\.id) == ["Online", "WhatsApp", "AI Chatbots"], "XP honours visibility options")
+        s.hideDemo = true
+        check(XPGroup.sections(s, query: "Beta").isEmpty, "search keeps demo contacts hidden")
+        s.hideDemo = false
+        let draft = Delivery.forContact("2")
+        draft.text = "hello\nworld :-)"
+        draft.send()
+        check(s.history["2"]?.last?.text == "hello\nworld :-)" && draft.text.isEmpty, "XP demo send keeps line breaks and clears the composer")
+        Delivery.discard("2"); s.history["2"] = nil
+        s.status = .offline
+        check(XPGroup.sections(s, query: "Beta").isEmpty, "offline status hides offline demo contacts")
+    }
+
     static func bridge() {
-        check(Bridge.same("+49 151 1234567", "0151 1234567"), "phone numbers match across prefixes")
+        check(Bridge.same("+49 151 1234567", "0049 151 1234567"), "international prefixes match")
         check(Bridge.same("A@B.de", "a@b.de"), "e-mail match is case-insensitive")
         check(!Bridge.same("+49 151 1234567", "+49 151 7654321"), "different numbers differ")
         check(!Bridge.same("123", "123"), "too short numbers never match")
@@ -65,6 +95,9 @@ enum SelfTest {
     }
 
     static func giphy() {
+        let local = (try? DebugHooks.sampleGIFs()) ?? []
+        check(local.count == 6 && local.allSatisfy { $0.thumb.isFileURL && $0.full.path.hasPrefix(Persist.dir.path + "/") },
+              "GIF previews use six local sample files")
         let ok = Data(#"{"data":[{"id":"abc","images":{"fixed_width_small":{"url":"https://m.giphy.com/t.gif"},"downsized":{"url":"https://m.giphy.com/d.gif"}}},{"id":"bad","images":{}}],"meta":{"status":200}}"#.utf8)
         let hits = try? Attach.parseHits(ok)
         check(hits?.count == 1 && hits?.first?.id == "abc" && hits?.first?.full.lastPathComponent == "d.gif", "giphy hits parsed, incomplete entries skipped")
@@ -74,7 +107,7 @@ enum SelfTest {
 
     /// A small fixture with the tables of Messages' chat.db: attachments, group chats, receipts.
     static func chatDB() {
-        let path = NSTemporaryDirectory() + "selftest-chat.db"; try? FileManager.default.removeItem(atPath: path)
+        let path = Persist.dir.appendingPathComponent("selftest-chat.db").path
         var db: OpaquePointer?
         guard sqlite3_open(path, &db) == SQLITE_OK else { check(false, "fixture db opens"); return }
         let sql = """
@@ -104,7 +137,10 @@ enum SelfTest {
         Bridge.dbOverride = path; defer { Bridge.dbOverride = nil; try? FileManager.default.removeItem(atPath: path) }
 
         check(Bridge.checkAccess() == .ok, "fixture db is readable")
-        let inc = Bridge.incoming(after: 0)
+        let inc = Bridge.incoming(after: 0, policy: .init(contacts: [
+            Contact(name: "Team", uin: "g1", bridge: "group:iMessage;+;chat999"),
+            Contact(name: "Others", uin: "g2", bridge: "group:iMessage;+;chat888")
+        ], autoAdd: true, groups: true))?.messages ?? []
         check(inc.map(\.rowid) == [1, 2, 3, 6], "incoming skips my own messages: \(inc.map(\.rowid))")
         check(inc.first(where: { $0.rowid == 2 })?.text == "" && inc.first(where: { $0.rowid == 2 })?.files == [NSHomeDirectory() + "/Pictures/selftest.png"], "attachment-only message: no placeholder text, path expanded")
         let g = inc.first(where: { $0.rowid == 3 })
@@ -120,7 +156,7 @@ enum SelfTest {
         let rg = Bridge.recentGroup(guid: "iMessage;+;chat999", limit: 5)
         check(rg.count == 1 && rg[0].text == "yo" && rg[0].from == "+491517654321" && !rg[0].fromMe, "group history with sender")
 
-        let r = Bridge.receipt(handle: "+491511234567")
+        let r = Bridge.receipt(handle: "+491511234567", sourceID: "im:5")
         check(r?.state == 1, "newest message delivered but not read -> state 1: \(String(describing: r))")
         check(Store.receiptText(2, Date(timeIntervalSinceReferenceDate: 4)).hasPrefix("✓✓ Read") && Store.receiptText(1, Date()) == "✓ Delivered", "receipt wording")
 
@@ -179,15 +215,19 @@ enum SelfTest {
         var lid = msg("49151234@s.whatsapp.net", "via lid"); lid.alt = "98765@lid"
         let lidContact = Contact(name: "Lid", uin: "wa3", bridge: "wa:98765@lid"); st.contacts.append(lidContact)
         st.waIncoming(lid)
-        check(st.history["wa3"]?.last?.text == "via lid" || st.history["wa1"]?.last?.text == "via lid", "a chat saved under its LID still matches a message that carries both forms")
+        check(st.history["wa3"]?.last?.text != "via lid" && st.history["wa1"]?.last?.text != "via lid", "ambiguous WhatsApp aliases are not routed to either chat")
         if case .message(let lm)? = WAProtocol.parse(#"{"type":"message","id":"L1","jid":"49151234@s.whatsapp.net","alt":"98765@lid","from":"x","text":"t","ts":1}"#) { check(lm.alt == "98765@lid", "alt form is parsed") } else { check(false, "lid message parsed") }
         st.contacts.removeAll { $0.uin == "wa3" }; st.history["wa3"] = nil; st.unread["wa3"] = nil
         st.waIncoming(msg("999@s.whatsapp.net", "stranger"))
         check(WABridge.shared.ignored.contains("999") || WABridge.shared.ignored.contains("+999"), "dropped chat is reported in the status: \(WABridge.shared.ignored)")
         check(st.history.values.allSatisfy { $0.allSatisfy { $0.text != "stranger" } }, "chats that were not imported are ignored")
-        st.log("wa1", "out", "on my way"); let n = st.history["wa1"]!.count
-        st.waIncoming(msg("49151234@s.whatsapp.net", "on my way", fromMe: true))
+        let echo = msg("49151234@s.whatsapp.net", "on my way", fromMe: true)
+        st.log("wa1", "out", "on my way", sourceID: "wa:" + echo.id)
+        let n = st.history["wa1"]!.count
+        st.waIncoming(echo)
         check(st.history["wa1"]!.count == n, "echo of my own send is not logged twice")
+        st.waIncoming(msg("49151234@s.whatsapp.net", "on my way", fromMe: true))
+        check(st.history["wa1"]!.count == n + 1, "same WhatsApp text with a new message ID is kept")
         st.waIncoming(msg("49151234@s.whatsapp.net", "typed on my phone", fromMe: true))
         check(st.history["wa1"]?.last?.text == "typed on my phone" && st.history["wa1"]?.last?.dir == "out", "message written on another device goes to the history")
         st.waAutoAdd = true; st.waIncoming(msg("4915999@s.whatsapp.net", "new here", name: "Zoe"))
@@ -208,6 +248,10 @@ enum SelfTest {
             check(has { if case .qr = $0 { return true }; return false } && has { if case .ready = $0 { return true }; return false }, "helper selftest: qr and ready")
             check(b.events.filter { if case .message = $0 { return true }; return false }.count == 2, "helper selftest: two messages")
             check(has { if case .message(let m) = $0 { return !m.files.isEmpty }; return false }, "helper selftest: message with a file")
+            check(has { if case .closed(let reason, _) = $0 { return reason == "selftest done" }; return false },
+                  "WhatsApp helper admits exactly one media download")
+            check(has { if case .sent(_, true, _, let id) = $0 { return id.hasPrefix("test-") }; return false },
+                  "helper confirms simulated message ID")
             b.stop(); b.extraArgs = []; b.events = []
         } else { print("note: WhatsApp helper run skipped (no Node found or helper not bundled)") }
 
@@ -224,7 +268,7 @@ enum SelfTest {
             }
         }
         // GIF -> MP4
-        let gif = FileManager.default.temporaryDirectory.appendingPathComponent("selftest.gif"), mp4 = FileManager.default.temporaryDirectory.appendingPathComponent("selftest.mp4")
+        let gif = Persist.dir.appendingPathComponent("selftest.gif"), mp4 = Persist.dir.appendingPathComponent("selftest.mp4")
         if let dest = CGImageDestinationCreateWithURL(gif as CFURL, UTType.gif.identifier as CFString, 3, nil) {
             CGImageDestinationSetProperties(dest, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
             for c in [NSColor.red, .green, .blue] {
@@ -233,7 +277,14 @@ enum SelfTest {
                 CGImageDestinationAddImage(dest, ctx.makeImage()!, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.2]] as CFDictionary)
             }
             check(CGImageDestinationFinalize(dest), "test GIF written")
-            do { try GifConverter.mp4(from: gif, to: mp4); let d = AVURLAsset(url: mp4).duration.seconds; check(d > 0.4 && d < 1.0, "GIF converted to a video of the right length: \(d)s") }
+            do {
+                try GifConverter.mp4(from: gif, to: mp4)
+                var duration: Double?
+                Task { @MainActor in duration = (try? await AVURLAsset(url: mp4).load(.duration).seconds) ?? 0 }
+                let deadline = Date().addingTimeInterval(5)
+                while duration == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+                check((0.4..<1.0).contains(duration ?? 0), "GIF converted to a video of the right length")
+            }
             catch { check(false, "GIF conversion: \(error)") }
         }
     }
@@ -254,9 +305,7 @@ enum SelfTest {
         let old = #"{"uin":"123","nick":"Old","status":"online","sounds":true,"contacts":[{"name":"A","uin":"1"}],"freqEnabled":true,"freqMode":"hour","minutes":15,"demoFirst":true,"aiEnabled":false,"history":{"1":[{"dir":"in","text":"hi","t":1000}]}}"#
         let o = try? JSONDecoder().decode(Saved.self, from: Data(old.utf8))
         check(o?.contacts.first?.notes == nil && o?.awayTexts == nil && o?.waEnabled == nil && o?.history["1"]?.first?.files == nil, "a 1.0 store loads")
-        // the real store of this Mac (read-only): must keep loading after every change
-        let real = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/ICQuel/store.json")
-        if let rd = try? Data(contentsOf: real) { check((try? JSONDecoder().decode(Saved.self, from: rd)) != nil, "this Mac's own store.json still decodes") }
+        check(Persist.testMode && Bridge.dbPath.hasPrefix(Persist.dir.path + "/"), "tests use an isolated Messages database")
     }
 
     static func autoReply() {

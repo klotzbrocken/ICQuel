@@ -51,7 +51,7 @@ struct SetupView: View {
         Text("You can change both later in Preferences.").foregroundColor(.hint)
     }
     @ViewBuilder var page1: some View {
-        Text("Show your real iMessage conversations as contacts, like an old-school messenger. Only the people you add are read; nothing else is read, stored or sent.").fixedSize(horizontal: false, vertical: true)
+        Text("Show your real iMessage conversations as contacts, like an old-school messenger. ICQuel checks sender and chat IDs before reading messages from selected chats.").fixedSize(horizontal: false, vertical: true)
         RRadio(title: "Yes, enable the bridge", on: bridge) { bridge = true }
         RRadio(title: "No, not now", on: !bridge) { bridge = false }
         if bridge {
@@ -64,7 +64,7 @@ struct SetupView: View {
                 if !bridgeMsg.isEmpty { Text(bridgeMsg).foregroundColor(.hint).fixedSize(horizontal: false, vertical: true) }
             }
             RGroup(title: "Your recent iMessage conversations") {
-                Text("After the permissions above: load your latest chats and tick the people you want as contacts. Names come from your Contacts (macOS asks once). The last 5 messages of each are loaded.").foregroundColor(.hint).fixedSize(horizontal: false, vertical: true)
+                Text("Preview names, addresses and dates. Names come from Contacts if allowed. Select chats to load their last five messages when you finish setup.").foregroundColor(.hint).fixedSize(horizontal: false, vertical: true)
                 RButton(title: "Load my conversations", minWidth: 170) { conv.load() }
                 ConvList(m: conv).frame(height: 150)
             }
@@ -72,7 +72,7 @@ struct SetupView: View {
         }
     }
     @ViewBuilder var page2: some View {
-        Text("AI chatbots appear as contacts that are always online and answer like chat friends. They need an Anthropic API key; messages then go to the Anthropic API.").fixedSize(horizontal: false, vertical: true)
+        Text("AI chatbots appear as contacts that are always online and answer like chat friends. Their messages go to \(s.aiProvider.title) using your API key.").fixedSize(horizontal: false, vertical: true)
         RRadio(title: "Yes, enable AI chat", on: ai) { ai = true }
         RRadio(title: "No, use sample messages only", on: !ai) { ai = false }
         if ai {
@@ -95,7 +95,7 @@ struct SetupView: View {
         if bridge { conv.importPicked() }
         if ai {
             let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !k.isEmpty { s.apiKey = k; s.keyLoaded = true; s.aiEnabled = true }
+            if !k.isEmpty { s.apiKey = k; s.aiEnabled = true }
             let b = botName.trimmingCharacters(in: .whitespaces)
             if !b.isEmpty { s.addBot(b, persona: persona, preset: preset) }
         }

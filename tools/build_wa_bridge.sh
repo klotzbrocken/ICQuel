@@ -12,7 +12,7 @@ cd "$W"
 node_modules/.bin/esbuild index.js --bundle --platform=node --format=cjs --target=node20 --minify=false \
   --external:sharp --external:jimp --external:link-preview-js --external:qrcode-terminal --external:audio-decode \
   --log-level=warning --outfile="$OUT/bridge.js" || die "esbuild failed"
-node "$OUT/bridge.js" --selftest </dev/null | python3 -c "import sys,json;[json.loads(l) for l in sys.stdin]" || die "bundle selftest failed"
+python3 "$HERE/test_wa_helper.py" "$OUT/bridge.js" || die "bundle selftest failed"
 
 # 2. universal node (skipped with NO_NODE=1: the app downloads Node on demand, see Sources/WhatsApp.swift)
 [ -n "${NO_NODE:-}" ] && { echo "built $OUT/bridge.js (no node)" >&2; exit 0; }

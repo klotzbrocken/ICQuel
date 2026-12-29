@@ -20,9 +20,13 @@ enum Assets {
     // MARK: installed packs
     static func installed() -> [(pack: ThemePack, dir: URL)] {
         let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(at: packsDir, includingPropertiesForKeys: nil) else { return [] }
+        guard let items = try? fm.contentsOfDirectory(at: packsDir, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) else { return [] }
         return items.compactMap { dir in
-            guard let d = try? Data(contentsOf: dir.appendingPathComponent("theme.json")), let p = try? JSONDecoder().decode(ThemePack.self, from: d) else { return nil }
+            guard let v = try? dir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  v.isDirectory == true, v.isSymbolicLink != true,
+                  let d = try? Data(contentsOf: dir.appendingPathComponent("theme.json")),
+                  let p = try? JSONDecoder().decode(ThemePack.self, from: d),
+                  p.id == dir.lastPathComponent, ThemeImport.validID(p.id) else { return nil }
             return (p, dir)
         }.sorted { $0.pack.name.lowercased() < $1.pack.name.lowercased() }
     }
@@ -47,12 +51,13 @@ enum Assets {
     }
     static func reload() { clearImageCache(); cachedDialogs = nil; applyIcon() }
     static func applyIcon() {
-        if let a = active, let img = NSImage(contentsOf: a.dir.appendingPathComponent("icon.png")) { NSApp.applicationIconImage = img } else if let f = resource("", "icon.png"), let img = NSImage(contentsOfFile: f) { NSApp.applicationIconImage = img } else { NSApp.applicationIconImage = nil }
+        if let a = active, let img = NSImage(contentsOf: a.dir.appendingPathComponent("icon.png")) { NSApp.applicationIconImage = img } else if Theme.isXP { NSApp.applicationIconImage = pic("xp_messenger") } else if let f = resource("", "icon.png"), let img = NSImage(contentsOfFile: f) { NSApp.applicationIconImage = img } else { NSApp.applicationIconImage = nil }
     }
 
     // MARK: lookup (pack first, then the built-in files)
     static func resource(_ sub: String, _ file: String) -> String? {
         let fm = FileManager.default
+        guard !file.contains("/"), file != "..", !sub.contains(".."), !sub.hasPrefix("/") else { return nil }
         var dirs: [String] = []
         if let a = active { dirs.append(a.dir.path + "/" + sub) }
         if let r = Bundle.main.resourcePath { dirs.append(r + "/" + sub) }
@@ -77,46 +82,13 @@ enum Assets {
 
     // MARK: import / remove
     struct ImportError: LocalizedError { let errorDescription: String? }
-    private static let allowed: Set<String> = ["png", "wav", "json", "txt", "md"]
-
     @discardableResult static func importPack(from src: URL) throws -> ThemePack {
-        let fm = FileManager.default
-        var root = src, temp: URL?
-        defer { if let t = temp { try? fm.removeItem(at: t) } }
-        if src.pathExtension.lowercased() == "zip" {
-            let t = fm.temporaryDirectory.appendingPathComponent("icquel-import-\(UUID().uuidString)")
-            try fm.createDirectory(at: t, withIntermediateDirectories: true); temp = t
-            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto"); p.arguments = ["-x", "-k", src.path, t.path]
-            try p.run(); p.waitUntilExit()
-            guard p.terminationStatus == 0 else { throw ImportError(errorDescription: "The zip file could not be unpacked.") }
-            root = t
-            if !fm.fileExists(atPath: t.appendingPathComponent("theme.json").path), let sub = try? fm.contentsOfDirectory(at: t, includingPropertiesForKeys: nil).first(where: { fm.fileExists(atPath: $0.appendingPathComponent("theme.json").path) }) { root = sub }
-        }
-        guard let d = try? Data(contentsOf: root.appendingPathComponent("theme.json")), let pack = try? JSONDecoder().decode(ThemePack.self, from: d) else {
-            throw ImportError(errorDescription: "No valid theme.json found. A theme needs a theme.json with at least \"id\" and \"name\".")
-        }
-        let id = pack.id.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "." }
-        guard !id.isEmpty, !id.hasPrefix("."), id == pack.id else { throw ImportError(errorDescription: "The theme id may only contain letters, digits, - _ and .") }
-        // copy only plain data files; no links, no code, size limited
-        let dest = packsDir.appendingPathComponent(id)
-        try? fm.removeItem(at: dest)
-        try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-        var total = 0
-        guard let en = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]) else { throw ImportError(errorDescription: "The folder could not be read.") }
-        for case let f as URL in en {
-            let v = try f.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-            guard v.isSymbolicLink != true, v.isRegularFile == true, allowed.contains(f.pathExtension.lowercased()) else { continue }
-            total += v.fileSize ?? 0
-            guard total < 80_000_000 else { try? fm.removeItem(at: dest); throw ImportError(errorDescription: "The theme is larger than 80 MB.") }
-            let rel = String(f.standardizedFileURL.path.dropFirst(root.standardizedFileURL.path.count + 1))
-            guard !rel.contains("..") else { continue }
-            let target = dest.appendingPathComponent(rel)
-            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try fm.copyItem(at: f, to: target)
-        }
+        let pack = try ThemeImport.install(from: src, into: packsDir)
+        if activeId == pack.id { select("pack:" + pack.id) }
         return pack
     }
     static func removePack(id: String) {
+        guard ThemeImport.validID(id) else { return }
         try? FileManager.default.removeItem(at: packsDir.appendingPathComponent(id))
         if activeId == id { select("classic") }
     }

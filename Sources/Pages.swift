@@ -27,7 +27,8 @@ struct AddWizardView: View {
         guard let name = found else { NSSound.beep(); return }
         step = 1
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-            Store.shared.add(name, uin: group == 1016 ? uin.filter(\.isNumber) : ""); step = 2
+            if Store.shared.add(name, uin: group == 1016 ? uin.filter(\.isNumber) : "") != nil { step = 2 }
+            else { step = 0; notice("That ICQ number is already in use. Choose another number.") }
         }
     }
     func reset() { email = ""; nick = ""; first = ""; last = ""; uin = ""; group = 1015; more = false; step = 0 }
@@ -164,7 +165,7 @@ struct ContactEditView: View {
             Text("Phone (FaceTime Video / Audio):"); RField(placeholder: c.flatMap { $0.isIM && !$0.isGroup ? $0.bridge : ($0.waJid.map(WAProtocol.number)) }.flatMap { $0.contains("@") ? nil : $0 } ?? "+49 151 1234567", text: $phone)
             if let b = c?.bridge, c?.isGroup != true { Text((c?.isWA == true ? "WhatsApp number: \(WAProtocol.number(c?.waJid ?? ""))" : "iMessage address: \(b)") + " (used when the fields stay empty)").foregroundColor(.hint).font(rf(10)).fixedSize(horizontal: false, vertical: true) }
             Text("Notes (private, stay on this Mac):"); RText(text: $notes).frame(height: 54)
-            if c?.isIM == true, c?.isGroup != true { RCheck(title: "Allow auto-reply when I am away (needs Auto-reply on in Preferences > Bridge)", on: $autoReply) }
+            if c?.isIM == true, c?.isGroup != true { RCheck(title: "Allow auto-reply when I am away (needs Auto-reply on in Preferences > Privacy)", on: $autoReply) }
             Spacer(minLength: 0)
             HStack { Spacer()
                 RButton(title: "Cancel") { WinMgr.shared.close("edit" + uin) }
@@ -199,14 +200,16 @@ final class ConvModel: ObservableObject {
     }
     func load() {
         state = "Reading Messages…"
+        let includeGroups = s.showGroups
         DispatchQueue.global(qos: .userInitiated).async {
-            let groups = self.s.showGroups ? Bridge.groups(limit: 10) : []
-            let list = (Bridge.conversations(limit: 15) + groups.map { Bridge.Conversation(handle: "group:" + $0.guid, last: $0.last, date: $0.date, count: 1) }).sorted { $0.date > $1.date }
-            for g in groups { self.groupNames["group:" + g.guid] = g.name }
+            let groups = includeGroups ? Bridge.groups(limit: 10) : []
+            let list = (Bridge.conversations(limit: 15) + groups.map { Bridge.Conversation(handle: "group:" + $0.guid, date: $0.date, count: 1) }).sorted { $0.date > $1.date }
             DispatchQueue.main.async {
-                self.convs = list; self.picked = Set(list.prefix(5).filter { !self.known($0.handle) }.map(\.handle))
+                for g in groups { self.groupNames["group:" + g.guid] = g.name }
+                self.names = self.groupNames
+                self.convs = list; self.picked.removeAll()
                 if list.isEmpty { self.state = Bridge.checkAccess() == .ok ? "No conversations found." : "Messages cannot be read yet. Give this app Full Disk Access first, restart it and load again." }
-                let mine = self.s.contacts.compactMap(\.bridge)
+                let mine = self.s.contacts.filter(\.isIM).compactMap(\.bridge)
                 Bridge.names(for: list.map(\.handle).filter { !$0.hasPrefix("group:") } + mine.filter { !$0.hasPrefix("group:") }) { n in DispatchQueue.main.async {
                     self.names = n.merging(self.groupNames) { a, _ in a }
                     // contacts added earlier under their number / address get the real name now
@@ -235,7 +238,7 @@ struct ConvList: View {
                 VStack(alignment: .leading, spacing: 1) {
                     RCheck(title: (m.names[c.handle] ?? c.handle) + (c.handle.hasPrefix("group:") ? "  (group)" : (m.names[c.handle] == nil ? "" : "  (\(c.handle))")) + (m.known(c.handle) ? "  – already added" : ""),
                            on: Binding(get: { m.picked.contains(c.handle) }, set: { if $0 { m.picked.insert(c.handle) } else { m.picked.remove(c.handle) } }))
-                    Text(c.last).font(rf(10)).foregroundColor(.hint).lineLimit(1).padding(.leading, 24)
+                    Text(c.date.formatted(date: .abbreviated, time: .shortened)).font(rf(10)).foregroundColor(.hint).lineLimit(1).padding(.leading, 24)
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .topLeading).padding(8) } }
@@ -250,7 +253,7 @@ final class WAImportModel: ObservableObject {
     func known(_ jid: String) -> Bool { s.contacts.contains { $0.bridge == "wa:" + jid } }
     func load() {
         WABridge.shared.chats { c in
-            let list = c.filter { !$0.group || self.s.showGroups }.sorted { $0.date > $1.date }.prefix(40)
+            let list = c.sorted { $0.date > $1.date }.prefix(40)
             self.chats = Array(list)
             self.state = list.isEmpty ? (WABridge.shared.state == .ready ? "No chats yet. Chats appear here after the first sync or when a message arrives; try again in a minute." : "WhatsApp is not connected (Preferences > Privacy).") : ""
         }
@@ -262,14 +265,14 @@ struct WAImportView: View {
     @StateObject private var m = WAImportModel()
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Choose the WhatsApp chats to show as contacts. Only the ones you tick are shown; all other chats are ignored.").fixedSize(horizontal: false, vertical: true)
+            Text("Choose WhatsApp chats by name and date. The helper needs your selection or automatic adding before downloading media.").fixedSize(horizontal: false, vertical: true)
             Sunken { ScrollView { VStack(alignment: .leading, spacing: 5) {
                 if !m.state.isEmpty { Text(m.state).foregroundColor(.hint).fixedSize(horizontal: false, vertical: true) }
                 ForEach(m.chats, id: \.jid) { c in
                     VStack(alignment: .leading, spacing: 1) {
                         RCheck(title: (c.name.isEmpty ? WAProtocol.number(c.jid) : c.name) + (c.group ? "  (group)" : "") + (m.known(c.jid) ? "  – already added" : ""),
                                on: Binding(get: { m.picked.contains(c.jid) }, set: { if $0 { m.picked.insert(c.jid) } else { m.picked.remove(c.jid) } }))
-                        Text(c.last).font(rf(10)).foregroundColor(.hint).lineLimit(1).padding(.leading, 24)
+                        Text(c.date.formatted(date: .abbreviated, time: .shortened)).font(rf(10)).foregroundColor(.hint).lineLimit(1).padding(.leading, 24)
                     }
                 }
             }.frame(maxWidth: .infinity, alignment: .topLeading).padding(8) } }.frame(maxHeight: .infinity)
@@ -287,7 +290,7 @@ struct MessagesImportView: View {
     @StateObject private var m = ConvModel()
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Choose the conversations to show as contacts. Only the ones you tick are used; the last 5 messages of each are loaded into its history.").fixedSize(horizontal: false, vertical: true)
+            Text("Preview shows names, addresses and dates only. Import loads up to five recent messages for each selected chat and enables the Messages bridge.").fixedSize(horizontal: false, vertical: true)
             ConvList(m: m).frame(maxHeight: .infinity)
             HStack {
                 RButton(title: "Select all") { m.picked = Set(m.convs.filter { !m.known($0.handle) }.map(\.handle)) }

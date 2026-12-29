@@ -12,33 +12,51 @@ enum ICQ {
         WinMgr.shared.open("wizard", "\(App.name) Setup", SetupView.size.width, SetupView.size.height) { SetupView() }
     }
     static func connecting() {
+        if Theme.isXP { WinMgr.shared.open("connect", "MSN Messenger", 280, 224) { XPConnecting() }; return }
         if Theme.isModern { WinMgr.shared.open("connect", App.name, 300, 90) { ModernConnecting() } } else { WinMgr.shared.open("connect", App.name, 340, 80) { ConnectingView() } }
     }
     static func begin() {
+        s.reviewLegacyRecipients()
         // the sample contacts (the dummy "friends") are added once, also when the setup assistant already created iMessage contacts or bots
         if !UserDefaults.standard.bool(forKey: "seeded") {
             UserDefaults.standard.set(true, forKey: "seeded")
-            if !s.contacts.contains(where: { !$0.isLive && !$0.isBot }) { s.contacts += seedContacts.map { Contact(name: $0, uin: Store.newUin()) }; s.save() }
+            if !s.contacts.contains(where: { !$0.isLive && !$0.isBot }) { for name in seedContacts { let c = s.newContact(name); s.contacts.append(c) }; s.save() }
         }
-        s.simulatePresence(); if s.status == .offline { s.status = .online }
-        openMain(); Sound.play("startup"); s.resetSched(); s.startBots(); s.startBridge(); WABridge.shared.onMessage = { s.waIncoming($0) }; WABridge.shared.startIfEnabled(); s.startIdleWatch(); offerMessagesImport(); if s.freqEnabled && s.demoFirst { s.startDemoFirst() }
+        s.simulatePresence()
+        if Theme.isXP {
+            s.status = UserDefaults.standard.object(forKey: "xp.automatic") as? Bool == false ? .offline : XP.initialStatus
+        } else if s.status == .offline { s.status = .online }
+        openMain()
+        if s.status != .offline { Sound.play("startup") }
+        s.resetSched(); s.startBots(); s.startBridge(); WABridge.shared.onMessage = { s.waIncoming($0) }; WABridge.shared.startIfEnabled(); s.startIdleWatch(); offerMessagesImport(); if s.freqEnabled && s.demoFirst { s.startDemoFirst() }
         refreshTray()
     }
     static func openMain() {
         leaveMenuOnly()
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+        if Theme.isXP {
+            let size = XPContacts.size, k = UI.fit(size.width, size.height, Luna.caption)
+            let top = NSPoint(x: screen.maxX - (size.width + 8) * k - 18, y: min(screen.maxY - 5, max(screen.maxY - 28, screen.minY + (size.height + 33) * k)))
+            WinMgr.shared.open("main", "MSN Messenger", size.width, size.height, at: top, resizable: true) { XPContacts() }
+            applyMainOptions()
+            return
+        }
         if Theme.isModern { WinMgr.shared.open("main", App.name, ModernMain.size.width, ModernMain.size.height, at: NSPoint(x: screen.maxX - ModernMain.size.width - 40, y: screen.maxY - 30)) { ModernMain() }; applyMainOptions(); return }
         WinMgr.shared.open("main", s.uin, 164, s.simpleMode ? 261 : 330, at: NSPoint(x: screen.maxX - 200, y: screen.maxY - 30), icon: "", small: true, resizable: true) { MainView() }
         applyMainOptions()
     }
     static func openSession(_ u: String, activate: Bool = true) {
         guard let c = s.contact(u) else { return }
+        if Theme.isXP {
+            WinMgr.shared.open("sess" + u, c.name + " - Conversation", XPChat.size.width, XPChat.size.height, resizable: true, activate: activate) { XPChat(uin: u) }
+            return
+        }
         WinMgr.shared.open("sess" + u, "Message Session: " + c.name, SessionView.size.width, SessionView.size.height, resizable: true, activate: activate) { SessionView(uin: u) }
     }
-    static func openSend(_ u: String) { if Theme.isModern { openSession(u); return }; if let c = s.contact(u) { _ = c; WinMgr.shared.open("send" + u, s.online.contains(u) && s.status != .offline ? "Send Online Message" : "Send Offline Message", SendView.size.width, SendView.size.height, resizable: true) { SendView(uin: u) } } }
+    static func openSend(_ u: String) { if Theme.isModern || Theme.isXP { openSession(u); return }; if let c = s.contact(u) { _ = c; WinMgr.shared.open("send" + u, s.online.contains(u) && s.status != .offline ? "Send Online Message" : "Send Offline Message", SendView.size.width, SendView.size.height, resizable: true) { SendView(uin: u) } } }
     static func openIncoming(_ u: String) {
-        if Theme.isModern { openSession(u); return }
-        guard let c = s.contact(u), !(s.unread[u] ?? []).isEmpty else { return }
+        if Theme.isModern || Theme.isXP { openSession(u); return }
+        guard s.contact(u) != nil, !(s.unread[u] ?? []).isEmpty else { return }
         WinMgr.shared.open("in" + u, IncomingView.title((s.unread[u] ?? []).count), IncomingView.size.width, IncomingView.size.height, resizable: true) { IncomingView(uin: u) }
     }
     // MARK: contact details: e-mail (opens the default mail app) and FaceTime
@@ -55,7 +73,12 @@ enum ICQ {
     static func offerMessagesImport() {
         guard s.bridgeEnabled, !Persist.testMode, !UserDefaults.standard.bool(forKey: "imsg_import_offered"), Bridge.checkAccess() == .ok else { return }
         UserDefaults.standard.set(true, forKey: "imsg_import_offered")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { openMessagesImport() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            guard s.bridgeEnabled, !s.contacts.contains(where: \.isIM) else { return }
+            retroBox("Import from Messages?", "Preview names, addresses and dates for recent iMessage chats? Only selected conversations will be imported.", icon: "question32", buttons: ["Preview", "Cancel"]) {
+                if $0 == 0 { openMessagesImport() }
+            }
+        }
     }
     static func openMessagesImport() {
         WinMgr.shared.close("msgimport")
@@ -73,7 +96,7 @@ enum ICQ {
     static func contactItems(_ c: Contact) -> [NSMenuItem] {
         [MItem("Edit Contact…") { openContactEdit(c.uin) }, MItem("Send Mail…", enabled: c.mailAddr != nil) { mail(c) },
          MItem("FaceTime Video", enabled: c.callTarget != nil) { faceTime(c, audio: false) }, MItem("FaceTime Audio", enabled: c.callTarget != nil) { faceTime(c, audio: true) },
-         MItem("Prepare AI Reply Draft", enabled: c.isLive && s.aiEnabled && s.aiDraftIMessage) { s.prepareDraft(for: c) }]
+         MItem("Prepare AI Reply Draft", enabled: s.canDraft(c)) { s.prepareDraft(for: c) }]
     }
     static func openFind() { WinMgr.shared.close("find"); WinMgr.shared.open("find", "Find – ICQ White Pages", FindView.size.width, FindView.size.height, resizable: Theme.isModern) { FindView() } }
     static func openActive() { WinMgr.shared.close("active"); WinMgr.shared.open("active", "ICQ ActiveList", ActiveListView.size.width, ActiveListView.size.height, resizable: Theme.isModern) { ActiveListView() } }
@@ -99,33 +122,42 @@ enum ICQ {
         let targets = s.contacts.filter { $0.uin != uin && (!$0.isLive || ($0.isWA ? s.waEnabled : s.bridgeEnabled)) }
         guard !targets.isEmpty, !(text.isEmpty && files.isEmpty) else { NSSound.beep(); return }
         popMenu(targets.map { c in MItem("Forward to " + c.name) {
-            retroBox("Forward message?", "Send this message to \(c.name)?", icon: "question32", buttons: ["Send", "Cancel"]) { if $0 == 0 { s.sendText(to: c.uin, text, files: files) } }
+            retroBox("Forward message?", "Send this message to \(c.name)?", icon: "question32", buttons: ["Send", "Cancel"]) { if $0 == 0 { Delivery.forward(to: c, text: text, files: files) } }
         } })
     }
     static func requestChat(_ uin: String) {
         guard let c = s.contact(uin) else { return }
         let text = "Hi \(c.name), do you have time for a chat? (ICQ chat request)"
-        retroBox("Request chat?", "Send \u{201C}\(text)\u{201D} to \(c.name)?", icon: "question32", buttons: ["Send", "Cancel"]) { if $0 == 0 { s.sendText(to: uin, text) } }
+        retroBox("Request chat?", "Send \u{201C}\(text)\u{201D} to \(c.name)?", icon: "question32", buttons: ["Send", "Cancel"]) { if $0 == 0 { Delivery.forward(to: c, text: text) } }
     }
     static func openArchive(_ u: String? = nil) { WinMgr.shared.open("archive", "Message Archive", 480, 360, resizable: Theme.isModern) { ArchiveView(cur: u ?? s.selected) } }
     static func openBot(_ u: String?) { let id = "bot" + (u ?? "new"); WinMgr.shared.open(id, u == nil ? "New AI Chatbot" : "Edit AI Chatbot", BotView.size.width, BotView.size.height) { BotView(uin: u) } }
     static func applyMainOptions() { WinMgr.shared.setLevel("main", (Theme.isModern ? s.opts.mOnTop : s.opts.alwaysOnTop) ? .floating : .normal) }
-    static func setSimple(_ simple: Bool) { if Theme.isModern { return }; s.simpleMode = simple; s.save(); WinMgr.shared.resize("main", 164, simple ? 261 : 330) }
+    static func setSimple(_ simple: Bool) { if Theme.isModern || Theme.isXP { return }; s.simpleMode = simple; s.save(); WinMgr.shared.resize("main", 164, simple ? 261 : 330) }
     static var relayouts = 0
     static func relayout(prefs: Bool = true) { relayouts += 1; WinMgr.shared.closeAll(); if s.uin.isEmpty { start(); return }; openMain(); refreshTray(); if prefs { openPrefs(0) } }
-        static func openAdd() {
+    static func openAdd() {
+        if Theme.isXP { WinMgr.shared.open("add", "Add a Contact", 347, 224) { XPAdd() }; return }
         if Theme.isModern { WinMgr.shared.open("add", "Add Users", ModernAdd.size.width, ModernAdd.size.height) { ModernAdd() }; return }
         WinMgr.shared.open("add", "Add Users", AddWizardView.size.width, AddWizardView.size.height) { AddWizardView() } }
     static func openAbout() {
+        if Theme.isXP { WinMgr.shared.open("about", "About " + App.name, 330, 220) { XPAbout() }; return }
         if Theme.isModern { WinMgr.shared.open("about", "About \(App.name)", ModernAbout.size.width, ModernAbout.size.height) { ModernAbout() }; return }
         WinMgr.shared.open("about", "About \(App.name)", AboutView.size.width, AboutView.size.height) { AboutView() }
     }
     static func confirmDelete(_ u: String) {
+        if Theme.isXP {
+            confirm("Delete Contact", "Remove \(s.contact(u)?.name ?? "?") from your contact list?", ok: "Delete", cancel: "Cancel") {
+                s.remove(u); WinMgr.shared.close("sess" + u)
+            }
+            return
+        }
         if Theme.isModern { confirm("Delete \(s.contact(u)?.name ?? "?")?", "The contact will be removed from your list.", ok: "Delete", cancel: "Cancel") { s.remove(u) }; return }
         WinMgr.shared.open("del" + u, "Confirm Delete User", DeleteView.size.width, DeleteView.size.height) { DeleteView(uin: u) } }
     static func openPrefs(_ tab: Int = 1) { WinMgr.shared.close("prefs"); if Theme.isModern { WinMgr.shared.open("prefs", "Preferences", 760, 540) { PrefsView(tab: tab) }; return }; WinMgr.shared.open("prefs", "\(App.name) Preferences – " + s.nick, PrefsView.width(tab), PrefsView.height(tab), icon: "prefsicon") { PrefsView(tab: tab) } }
     static func setStatus(_ st: Status) {
         s.status = st; s.save(); refreshTray()
+        if Theme.isXP { return }
         if Theme.isModern, [.away, .na, .occupied, .dnd, .ffc].contains(st) {
             WinMgr.shared.close("away"); WinMgr.shared.open("away", "Status Message", ModernAway.size.width, ModernAway.size.height) { ModernAway(status: st) }
         }
@@ -188,7 +220,7 @@ enum ICQ {
          RMItem(title: "ICQ Active List", icon: "m_active", children: [RMItem(title: "Show ICQ ActiveLists", fn: { openActive() }), RMItem(title: "ICQ ActiveList Preferences", fn: { openPrefs(1) })]),
          RMItem(title: "E-ICQ", icon: "m_eicq", children: stub(["E-ICQ Online", "E-ICQ Options"]))]
     }
-    static func statusRItems() -> [RMItem] { Status.allCases.map { st in RMItem(title: st.menuLabel, icon: st.rawValue, checked: s.status == st, fn: { setStatus(st) }) } }
+    static func statusRItems() -> [RMItem] { if Theme.isXP { return XP.statuses() }; return Status.allCases.map { st in RMItem(title: st.menuLabel, icon: st.rawValue, checked: s.status == st, fn: { setStatus(st) }) } }
     static func mainMenu() {
         popRMenu([RMItem(title: "Add/Find Users", fn: { openAdd() }), RMItem(sep: true)] + icqEntries() + [
             RMItem(sep: true),
@@ -252,7 +284,8 @@ enum ICQ {
     static func refreshTray() {
         guard let b = tray?.button else { return }
         b.toolTip = "[\(s.uin)]"
-        let n = s.unreadCount, name = n > 0 && s.flash ? "msg" : s.status.rawValue
+        let n = s.unreadCount
+        let name = Theme.isXP ? "xp_" + (n > 0 && s.flash ? "mail" : s.status.xpIcon) : (n > 0 && s.flash ? "msg" : s.status.rawValue)
         let i = pic(name).copy() as! NSImage; i.size = NSSize(width: 16, height: 16); b.image = i
         tray?.isVisible = dockHidden || menuOnly || (!s.uin.isEmpty && WinMgr.shared.has("main")) || n > 0
         NSApp.dockTile.badgeLabel = n > 0 ? String(n) : nil
@@ -273,8 +306,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ICQ.tray?.button?.target = self; ICQ.tray?.button?.action = #selector(trayClick); ICQ.tray?.button?.sendAction(on: [.leftMouseUp, .rightMouseUp]); ICQ.tray?.isVisible = ICQ.dockHidden
         buildMenu()
         Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { _ in Store.shared.flash.toggle() }
-        Timer.scheduledTimer(withTimeInterval: 25, repeats: true) { _ in Store.shared.shuffleOne() }
-        ICQ.start()
+        if !Persist.testMode { Timer.scheduledTimer(withTimeInterval: 25, repeats: true) { _ in Store.shared.shuffleOne() } }
+        if !Persist.testMode { ICQ.start() }
         #if DEBUG
         DebugHooks.run()
         #endif
@@ -322,6 +355,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 let app = NSApplication.shared
+#if DEBUG
+if Persist.testMode {
+    try FileManager.default.createDirectory(at: Persist.dir, withIntermediateDirectories: true)
+    if ProcessInfo.processInfo.environment["ICQ_XP_DEMO"] != nil,
+       let source = ProcessInfo.processInfo.environment["ICQ_SAMPLE_PROFILE"] {
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: source), to: Persist.file)
+    }
+    atexit { try? FileManager.default.removeItem(at: Persist.dir) }
+}
+#endif
+// Load or explicitly recover the profile before enabling the updater and services.
+_ = Store.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()

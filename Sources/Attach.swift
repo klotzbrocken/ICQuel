@@ -10,8 +10,9 @@ enum Attach {
     static var sizeIndex: Int { get { min(2, max(0, UserDefaults.standard.integer(forKey: "msgSize"))) } set { UserDefaults.standard.set(newValue, forKey: "msgSize") } }
 
     /// Folder for downloaded pictures; Messages can read files from here (not from /tmp).
-    private static var outDir: URL {
-        let d = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent("ICQuel", isDirectory: true)
+    static var outDir: URL {
+        let d = Persist.testMode ? Persist.dir.appendingPathComponent("test-media") :
+            FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent("ICQuel", isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true); return d
     }
     /// Messages refuses attachments above ~100 MB.
@@ -25,6 +26,13 @@ enum Attach {
     }
 
     static func pickFile(_ uin: String) {
+        #if DEBUG
+        if Persist.testMode {
+            let item = Persist.dir.appendingPathComponent("Example.txt")
+            if (try? Data("Example attachment".utf8).write(to: item)) != nil { add(uin, item) }
+            return
+        }
+        #endif
         let p = NSOpenPanel(); p.canChooseFiles = true; p.canChooseDirectories = false; p.allowsMultipleSelection = false
         NSApp.activate(ignoringOtherApps: true)
         if p.runModal() == .OK, let u = p.url { add(uin, u) }
@@ -45,6 +53,12 @@ enum Attach {
         }
     }
     static func pickPhoto(_ uin: String) {
+        #if DEBUG
+        if Persist.testMode {
+            if let url = Bundle.main.url(forResource: "xp_hill", withExtension: "png", subdirectory: "img") { add(uin, url) }
+            return
+        }
+        #endif
         var cfg = PHPickerConfiguration(); cfg.filter = .images; cfg.selectionLimit = 1
         let vc = PHPickerViewController(configuration: cfg), d = PickDelegate(uin); vc.delegate = d
         let w = NSWindow(contentViewController: vc); w.title = "Photos"; w.setContentSize(NSSize(width: 560, height: 440)); w.center()
@@ -57,7 +71,7 @@ enum Attach {
         return (k?.isEmpty ?? true) ? nil : k
     }
     static func giphy(_ uin: String) {
-        guard giphyKey != nil else {
+        guard Persist.testMode || giphyKey != nil else {
             ICQ.askText("Giphy", "Enter your free Giphy API key (developers.giphy.com). It is stored on this Mac only:") { UserDefaults.standard.set($0, forKey: "giphyKey"); giphy(uin) }; return
         }
         WinMgr.shared.close("gif")
@@ -65,6 +79,9 @@ enum Attach {
     }
     struct GifHit: Identifiable { let id: String; let thumb: URL; let full: URL }
     static func search(_ q: String) async throws -> [GifHit] {
+        #if DEBUG
+        if Persist.testMode { return try DebugHooks.sampleGIFs() }
+        #endif
         guard let key = giphyKey else { return [] }
         var c = URLComponents(string: q.isEmpty ? "https://api.giphy.com/v1/gifs/trending" : "https://api.giphy.com/v1/gifs/search")!
         c.queryItems = [.init(name: "api_key", value: key), .init(name: "limit", value: "12"), .init(name: "rating", value: "pg-13")] + (q.isEmpty ? [] : [.init(name: "q", value: q)])
@@ -87,7 +104,11 @@ enum Attach {
     static func take(_ hit: GifHit, _ uin: String) {
         Task {
             do {
-                let (g, _) = try await URLSession.shared.data(from: hit.full)
+                let g: Data
+                if Persist.testMode {
+                    guard hit.full.isFileURL, hit.full.path.hasPrefix(Persist.dir.path + "/") else { return }
+                    g = try Data(contentsOf: hit.full)
+                } else { (g, _) = try await URLSession.shared.data(from: hit.full) }
                 let dst = outDir.appendingPathComponent("giphy-" + hit.id + ".gif"); try g.write(to: dst); add(uin, dst)
                 DispatchQueue.main.async { WinMgr.shared.close("gif") }
             } catch { DispatchQueue.main.async { notice("Giphy failed: \(error.localizedDescription)") } }
@@ -98,7 +119,7 @@ enum Attach {
     static func moreItems(_ uin: String, openSend: Bool = false) -> [NSMenuItem] {
         func go(_ f: @escaping () -> Void) -> () -> Void { { if openSend { ICQ.openSend(uin) }; f() } }
         let n = Store.shared.attachments[uin]?.count ?? 0
-        var m: [NSMenuItem] = [MItem("Generate New AI Answer", enabled: Store.shared.aiEnabled, fn: go { if let c = Store.shared.contact(uin) { Store.shared.prepareDraft(for: c, force: true) } }),
+        var m: [NSMenuItem] = [MItem("Generate New AI Answer", enabled: Store.shared.contact(uin).map(Store.shared.canDraft) == true, fn: go { if let c = Store.shared.contact(uin) { Store.shared.prepareDraft(for: c, force: true) } }),
                  MItem("Insert GIF (Giphy)…", fn: go { giphy(uin) }),
                  MItem("Insert Picture (Photos)…", fn: go { pickPhoto(uin) }),
                  MItem("Insert File…", fn: go { pickFile(uin) })]
@@ -110,8 +131,15 @@ enum Attach {
 /// Animated GIF thumbnail.
 private struct GifThumb: NSViewRepresentable {
     let url: URL
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSImageView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: CGSize(width: 110, height: 96))
+    }
     func makeNSView(context: Context) -> NSImageView {
         let v = NSImageView(); v.animates = true; v.imageScaling = .scaleProportionallyUpOrDown
+        if Persist.testMode {
+            if url.isFileURL, url.path.hasPrefix(Persist.dir.path + "/") { v.image = NSImage(contentsOf: url) }
+            return v
+        }
         Task { if let (d, _) = try? await URLSession.shared.data(from: url), let img = NSImage(data: d) { await MainActor.run { v.image = img } } }
         return v
     }
@@ -140,7 +168,7 @@ struct GifPicker: View {
             ScrollView {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
                     ForEach(hits) { h in
-                        GifThumb(url: h.thumb).frame(height: 96).background(Color.black.opacity(0.06)).overlay(Rectangle().stroke(Color.gray.opacity(0.5)))
+                        GifThumb(url: h.thumb).frame(height: 96).clipped().background(Color.black.opacity(0.06)).overlay(Rectangle().stroke(Color.gray.opacity(0.5)))
                             .contentShape(Rectangle()).onTapGesture { Attach.take(h, uin) }
                     }
                 }
@@ -180,6 +208,9 @@ struct AttachList: View {
 }
 private struct InlineImage: NSViewRepresentable {
     let path: String
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSImageView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: nsView.image?.size ?? .zero)
+    }
     func makeNSView(context: Context) -> NSImageView { let v = NSImageView(image: NSImage(contentsOfFile: path) ?? NSImage()); v.animates = true; v.imageScaling = .scaleProportionallyUpOrDown; return v }
     func updateNSView(_ v: NSImageView, context: Context) {}
 }

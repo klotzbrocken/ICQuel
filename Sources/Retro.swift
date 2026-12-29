@@ -1,19 +1,19 @@
 import SwiftUI
 import AppKit
 
-// Windows-98 look for the window contents; the window chrome itself stays native macOS.
+// Shared controls for the classic family of window skins.
 extension Color {
-    // surface colours of the classic family (Win98 / Platinum / Aqua)
-    static var gray98: Color { switch Theme.skin { case .win98: return Color(red: 192 / 255, green: 192 / 255, blue: 192 / 255); case .platinum: return Color(white: 221 / 255); case .aqua: return Color(white: 233 / 255) } }
-    static var navy: Color { switch Theme.skin { case .win98: return Color(red: 0, green: 0, blue: 128 / 255); case .platinum: return Color(white: 0.18); case .aqua: return Color(red: 0.22, green: 0.47, blue: 0.90) } }
-    static var shade: Color { switch Theme.skin { case .win98: return Color(white: 0.5); case .platinum: return Color(white: 0.52); case .aqua: return Color(white: 0.56) } }
-    static var light: Color { switch Theme.skin { case .win98: return Color(white: 223 / 255); default: return Color(white: 0.9) } }
+    static var gray98: Color { switch Theme.skin { case .xp: return Luna.face; case .win98: return Color(red: 192 / 255, green: 192 / 255, blue: 192 / 255); case .platinum: return Color(white: 221 / 255); case .aqua: return Color(white: 233 / 255) } }
+    static var navy: Color { switch Theme.skin { case .xp: return Luna.selection; case .win98: return Color(red: 0, green: 0, blue: 128 / 255); case .platinum: return Color(white: 0.18); case .aqua: return Color(red: 0.22, green: 0.47, blue: 0.90) } }
+    static var shade: Color { switch Theme.skin { case .xp: return Luna.rgb(0x808080); case .win98: return Color(white: 0.5); case .platinum: return Color(white: 0.52); case .aqua: return Color(white: 0.56) } }
+    static var light: Color { switch Theme.skin { case .xp: return Luna.rgb(0xF1EFE2); case .win98: return Color(white: 223 / 255); default: return Color(white: 0.9) } }
     static var ink: Color { Theme.isModern ? Color.primary : .black }
     /// explanatory text: readable in the dark Mac theme as well
     static var hint: Color { Theme.isModern ? Color.primary.opacity(0.75) : Color(white: 0.3) }
 }
 func rf(_ s: CGFloat = 10.5, bold: Bool = false) -> Font {
     if Theme.isModern { return .system(size: s + 2, weight: bold ? .semibold : .regular) }
+    if Theme.isXP { return Font(Luna.font(s == 10.5 ? 11 : s, bold: bold)) }
     if Theme.skin == .aqua { return .custom(bold ? "LucidaGrande-Bold" : "LucidaGrande", size: s * 0.9) }
     if Theme.skin == .platinum { return bold ? Font.custom("Geneva", size: s * 0.9).bold() : .custom("Geneva", size: s * 0.9) }   // Mac OS 8/9 system font family
     return .custom(bold ? "Helvetica-Bold" : "Helvetica", size: s)
@@ -47,7 +47,14 @@ struct Bevel: View {
     var win = false   // window frames: light grey outer / white inner on the top-left
     var body: some View {
         if Theme.isModern { Rectangle().stroke(Color.primary.opacity(0.25), lineWidth: 1).allowsHitTesting(false) }
-        else { switch Theme.skin { case .win98: classic; case .platinum: platinum; case .aqua: aqua } }
+        else {
+            switch Theme.skin {
+            case .xp: Rectangle().strokeBorder(win ? Color.shade : (raised ? Luna.paneEdge : Luna.fieldEdge), lineWidth: 1).allowsHitTesting(false)
+            case .win98: classic
+            case .platinum: platinum
+            case .aqua: aqua
+            }
+        }
     }
     var classic: some View {
         Canvas { c, s in
@@ -76,7 +83,8 @@ struct RButton: View {
     let title: String; var isDefault = false; var minWidth: CGFloat = 75; let action: () -> Void
     var body: some View {
         if Theme.isModern { Button(title, action: action).keyboardShortcut(isDefault ? KeyboardShortcut.defaultAction : nil).frame(minWidth: minWidth > 75 ? minWidth : nil) }
-        else { Button(title, action: action).buttonStyle(RetroButtonStyle(isDefault: isDefault, minWidth: minWidth)) }
+        else { Button(title, action: action).buttonStyle(RetroButtonStyle(isDefault: isDefault, minWidth: minWidth))
+                .keyboardShortcut(Theme.isXP && isDefault ? KeyboardShortcut.defaultAction : nil) }
     }
 }
 
@@ -152,9 +160,15 @@ struct RGroup<Content: View>: View {
     var classic: some View {
         VStack(alignment: .leading, spacing: 4) { content }.padding(.horizontal, 8).padding(.top, 12).padding(.bottom, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .overlay(Rectangle().stroke(Color.shade, lineWidth: 1))
-            .overlay(Rectangle().stroke(Color.white, lineWidth: 1).offset(x: 1, y: 1).mask(Rectangle().stroke(lineWidth: 2)))
-            .overlay(Text(title).font(rf()).foregroundColor(.black).padding(.horizontal, 3).background(Color.gray98).padding(.leading, 6).offset(y: -7), alignment: .topLeading)
+            .overlay {
+                if Theme.isXP {
+                    RoundedRectangle(cornerRadius: 2).strokeBorder(Luna.rgb(0xD0D0BF), lineWidth: 1)
+                } else {
+                    Rectangle().stroke(Color.shade, lineWidth: 1)
+                    Rectangle().stroke(Color.white, lineWidth: 1).offset(x: 1, y: 1).mask(Rectangle().stroke(lineWidth: 2))
+                }
+            }
+            .overlay(Text(title).font(rf()).foregroundColor(Theme.isXP ? Luna.rgb(0x0046D5) : .black).padding(.horizontal, 3).background(Color.gray98).padding(.leading, 6).offset(y: -7), alignment: .topLeading)
             .padding(.top, 7)
     }
 }

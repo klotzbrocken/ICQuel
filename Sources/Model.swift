@@ -27,7 +27,9 @@ struct Contact: Identifiable, Codable, Hashable {
     var bridge: String? = nil      // phone number / e-mail of an iMessage contact reached through the Messages bridge
     var email: String? = nil, phone: String? = nil   // optional details for "Send Mail" and FaceTime
     var notes: String? = nil       // private notes about the contact (never sent anywhere)
-    var autoReply: Bool? = nil     // may get an automatic away reply (needs Auto-reply on in Preferences > Bridge)
+    var autoReply: Bool? = nil     // may get an automatic away reply (needs Auto-reply on in Preferences > Privacy)
+    var number: String? = nil  // displayed ICQ number, separate from the history key
+    var displayNumber: String { number ?? uin }
     var isLive: Bool { bridge != nil }
     /// An iMessage group chat (bridge = "group:<chat guid>").
     var isGroup: Bool { bridge?.hasPrefix("group:") == true || (isWA && (waJid ?? "").hasSuffix("@g.us")) }
@@ -66,7 +68,26 @@ struct MainOpts: Codable, Equatable {
     }
     enum K: String, CodingKey { case tabs, search, icqNow, services, btnInstructions, btnRandom, btnWeb, btnCool, showOffline, showIMessage, alwaysOnTop, mProfile, mToolbar, mButtons, mOffline, mIMessage, mOnTop }
 }
-struct Msg: Codable { var dir: String; var text: String; var t: Date; var files: [String]? = nil }
+struct Msg: Codable, Identifiable {
+    var dir: String
+    var text: String
+    var t: Date
+    var files: [String]? = nil
+    var sourceID: String? = nil  // exact bridge identifier when available
+    var id = UUID()             // stable row identity, including equal timestamps
+}
+
+extension Msg {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        dir = try c.decode(String.self, forKey: .dir)
+        text = try c.decode(String.self, forKey: .text)
+        t = try c.decode(Date.self, forKey: .t)
+        files = try c.decodeIfPresent([String].self, forKey: .files)
+        sourceID = try c.decodeIfPresent(String.self, forKey: .sourceID)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+    }
+}
 enum FreqMode: String, Codable { case hour, interval }
 
 let dummyMessages = [
@@ -101,45 +122,37 @@ struct Saved: Codable {
     var awayTexts: [String: String]? = nil
     var waEnabled: Bool? = nil, waAutoAdd: Bool? = nil
     var aiLocal: Bool? = nil, aiSummary: Bool? = nil, autoReplyOn: Bool? = nil, autoReplyText: String? = nil, autoReplyAI: Bool? = nil, autoReplied: [String: Double]? = nil
+    var aiHelperTarget: String? = nil, heldAutoReplies: Set<String>? = nil
 }
 
-/// Contacts, bots, history and settings live in ~/Library/Application Support/ICQ99b/store.json (one backup copy is kept),
-/// not in UserDefaults: resetting preferences or rebuilding the app must never lose the user's chatbots.
-/// Test runs (ICQ_SNAPSHOT) use a throw-away folder and never touch real data.
+/// Profile location. Test runs never use the live data directory.
 enum Persist {
     #if DEBUG
-    static var testMode: Bool { ProcessInfo.processInfo.environment["ICQ_SNAPSHOT"] != nil || ProcessInfo.processInfo.environment["ICQ_SELFTEST"] != nil }
+    static let testMode = ["ICQ_SNAPSHOT", "ICQ_SELFTEST", "ICQ_THEMELOOP", "ICQ_XP_DEMO"].contains { ProcessInfo.processInfo.environment[$0] != nil }
     #else
     static var testMode: Bool { false }
     #endif
+    private static let testDir = FileManager.default.temporaryDirectory.appendingPathComponent("icq-test-" + UUID().uuidString)
     static var dir: URL {
         let fm = FileManager.default
-        if testMode { return fm.temporaryDirectory.appendingPathComponent("icq-test-\(ProcessInfo.processInfo.processIdentifier)") }
-        if let d = ProcessInfo.processInfo.environment["ICQUEL_DATA_DIR"], !d.isEmpty { return URL(fileURLWithPath: d, isDirectory: true) }   // e.g. tools/demo.sh: run on made-up data
+        if testMode { return testDir }
+        if let d = ProcessInfo.processInfo.environment["ICQUEL_DATA_DIR"], !d.isEmpty { return URL(fileURLWithPath: d, isDirectory: true) }
         return fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("ICQuel")
     }
-    /// Data written by the first versions (folder "ICQ99b") is copied over once.
-    static var file: URL { dir.appendingPathComponent("store.json") }
-    private static var backedUp = false
-    static func load() -> Data? {
-        try? Data(contentsOf: file)
-    }
-    static func write(_ d: Data) {
-        let fm = FileManager.default
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        if !backedUp, fm.fileExists(atPath: file.path) { try? fm.removeItem(at: dir.appendingPathComponent("store.bak")); try? fm.copyItem(at: file, to: dir.appendingPathComponent("store.bak")); backedUp = true }
-        try? d.write(to: file, options: .atomic)
-    }
+    static var file: URL { files.file }
+    static func load() -> Data? { try? Data(contentsOf: file) }
 }
 
 enum Keychain { // the AI API key lives in the login keychain, not in UserDefaults
     private static func base(_ account: String) -> [String: Any] { [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "ICQ99b", kSecAttrAccount as String: account] }
     static func set(_ v: String, account: String = "ai-api-key") {
+        guard !Persist.testMode else { return }
         SecItemDelete(base(account) as CFDictionary)
         guard !v.isEmpty else { return }
         var a = base(account); a[kSecValueData as String] = Data(v.utf8); SecItemAdd(a as CFDictionary, nil)
     }
     static func get(account: String = "ai-api-key") -> String {
+        guard !Persist.testMode else { return "" }
         var q = base(account); q[kSecReturnData as String] = true; q[kSecMatchLimit as String] = kSecMatchLimitOne
         var r: CFTypeRef?
         guard SecItemCopyMatching(q as CFDictionary, &r) == errSecSuccess, let d = r as? Data else { return "" }
@@ -160,7 +173,6 @@ final class Store: ObservableObject {
         }
     }
     var statusSince = Date()
-    var regen = Set<String>()
     @Published var attachments: [String: [URL]] = [:]   // files / pictures waiting in the send window
     @Published var sounds = true
     @Published var contacts: [Contact] = []
@@ -168,8 +180,8 @@ final class Store: ObservableObject {
     @Published var freqMode = FreqMode.hour
     @Published var minutes = 15
     @Published var demoFirst = true
-    @Published var aiEnabled = false
-    @Published var apiModel = "claude-haiku-5-5"
+    @Published var aiEnabled = false { didSet { if aiEnabled != oldValue { aiRevision += 1 } } }
+    @Published var apiModel = "claude-haiku-5-5" { didSet { if apiModel != oldValue { aiRevision += 1 } } }
     @Published var simpleMode = false
     @Published var botInit = true
     @Published var opts = MainOpts()
@@ -193,14 +205,17 @@ final class Store: ObservableObject {
     @Published var bridgeAutoAdd = false     // new 1:1 iMessages from people that are not imported yet create a contact (off by default: privacy)
     @Published var aiDraftIMessage = false   // AI writes a reply DRAFT for incoming iMessages (never sent by the app)
     @Published var aiDrafts: [String: String] = [:]
-    @Published var aiLocal = false           // Apple's on-device model for drafts, translation, summaries and auto-replies
+    @Published var aiLocal = false           // Apple's on-device model for drafts, summaries and auto-replies
     @Published var aiSummary = false         // "what did I miss" summary when I am back
     @Published var autoReplyOn = false       // automatic away reply to allowed contacts (iMessage)
     @Published var autoReplyText = "Sorry, I can't answer right now. I'll get back to you later. (automatic reply)"
     @Published var autoReplyAI = false       // the AI writes the away reply
     var autoReplied: [String: Double] = [:]  // contact -> time of the last automatic reply
     @Published var drafting = Set<String>()   // contacts for whom the AI is writing a draft right now
-    private var lastDraftError = Date.distantPast
+    var lastAIError = Date.distantPast
+    @Published var helperStatus = ""
+    var pendingAutoReplies = Set<String>()
+    @Published var heldAutoReplies = Set<String>()
     @Published var botMin = 5
     @Published var botMax = 20
     @Published var history: [String: [Msg]] = [:]
@@ -208,88 +223,73 @@ final class Store: ObservableObject {
     @Published var unread: [String: [Msg]] = [:]
     @Published var flash = false
     @Published var selected: String?
-    /// The AI key lives in the Keychain. It is loaded in the background: the system may ask for permission (the app is re-signed on every build),
-    /// and that prompt must never block the UI or app start.
-    var apiKey = "" { didSet { if !loadingKey { Keychain.set(apiKey, account: aiProvider.account) } } }
+    var aiKeys = AIKeys()
+    var aiRevision = 0, modelRequest = 0
     @Published var aiProvider = AIProvider.anthropic
-    var aiModels: [String: String] = [:]          // last chosen model per provider
-    @Published var modelList: [String: [String]] = [:]   // live model lists per provider (Preferences drop-down)
+    var aiModels: [String: String] = [:]
+    @Published var modelList: [String: [String]] = [:]
     @Published var keyStatus = ""
-    /// Loads the model list of the active provider with the current key; also tells whether the key works.
-    func refreshModels() {
-        let p = aiProvider, k = apiKey
-        guard !k.isEmpty else { keyStatus = ""; return }
-        keyStatus = "Checking key…"
-        Task {
-            do { let l = try await AIChat.fetchModels(provider: p, key: k); await MainActor.run { if p == self.aiProvider { self.modelList[p.rawValue] = l; self.keyStatus = "Key works · \(l.count) models available" } } }
-            catch { await MainActor.run { if p == self.aiProvider { self.keyStatus = error.localizedDescription } } }
-        }
-    }
     /// Entries of the model drop-down: the live list (else the built-in one), always including the current choice.
     func modelChoices() -> [String] {
         var l = modelList[aiProvider.rawValue] ?? aiProvider.fallbackModels
         if !apiModel.isEmpty, !l.contains(apiModel) { l.insert(apiModel, at: 0) }
         return l
     }
-    /// Switches the AI service: each provider keeps its own key (Keychain) and model.
-    func switchProvider(_ p: AIProvider) {
-        guard p != aiProvider else { return }
-        aiModels[aiProvider.rawValue] = apiModel
-        aiProvider = p; AIChat.provider = p
-        apiModel = aiModels[p.rawValue] ?? p.defaultModel
-        loadingKey = true; apiKey = ""; loadingKey = false; keyLoaded = false; loadStarted = false
-        loadKeyAsync(); save()
-    }
-    @Published var keyLoaded = false
-    private var loadingKey = false
-
     private var plan: [Date] = [], windowEnd = Date(), nextAt = Date(), lastMsg = -1
     private var sched: Timer?, first: Timer?
 
     init() {
-        if let d = Persist.load(), let s = try? JSONDecoder().decode(Saved.self, from: d) {
+        if let s = Persist.openProfile() {
             uin = s.uin; nick = s.nick; status = s.status; sounds = s.sounds; contacts = s.contacts
             freqEnabled = s.freqEnabled; freqMode = s.freqMode; minutes = s.minutes; demoFirst = s.demoFirst
-            aiEnabled = s.aiEnabled; history = s.history; apiModel = s.apiModel ?? "claude-haiku-5-5"; aiProvider = AIProvider(rawValue: s.aiProvider ?? "") ?? .anthropic; aiModels = s.aiModels ?? [:]; AIChat.provider = aiProvider; simpleMode = s.simpleMode ?? false
+            aiEnabled = s.aiEnabled; history = s.history; simpleMode = s.simpleMode ?? false
+            aiProvider = AIProvider(rawValue: s.aiProvider ?? "") ?? .anthropic
+            aiModels = s.aiModels ?? [:]
+            apiModel = s.apiModel ?? aiModels[aiProvider.rawValue] ?? aiProvider.defaultModel
             botInit = s.botInit ?? true; botMin = s.botMin ?? 5; botMax = s.botMax ?? 20; opts = s.opts ?? MainOpts(); appName = s.appName ?? "ICQuel"; bridgeEnabled = s.bridgeEnabled ?? false; bridgeLast = s.bridgeLast ?? 0
             autoAway = s.autoAway ?? false; autoAwayMin = s.autoAwayMin ?? 15; autoAwayDND = s.autoAwayDND ?? false
             hideDemo = s.hideDemo ?? false; aiDraftIMessage = s.aiDraftIMessage ?? false; bridgeAutoAdd = s.bridgeAutoAdd ?? false; showGroups = s.showGroups ?? false; awayTexts = s.awayTexts ?? [:]; waEnabled = s.waEnabled ?? false; waAutoAdd = s.waAutoAdd ?? false; showReceipts = s.showReceipts ?? true
             aiLocal = s.aiLocal ?? false; aiSummary = s.aiSummary ?? false; autoReplyOn = s.autoReplyOn ?? false; autoReplyAI = s.autoReplyAI ?? false
             if let t = s.autoReplyText, !t.isEmpty { autoReplyText = t }; autoReplied = s.autoReplied ?? [:]
-            AIChat.useLocal = aiLocal
+            heldAutoReplies = s.heldAutoReplies ?? []
+            // Older confirmations always named Anthropic, even for a different destination.
+            if !aiLocal && s.aiHelperTarget != helperTarget { revokeCloudPermissions() }
         }
         online = Set(contacts.filter { $0.isBot || $0.isLive }.map(\.uin))   // AI chatbots and bridged contacts are always shown online
     }
-    private var loadStarted = false
-    /// Loads the key only when it is needed (AI reply or the AI prefs page), never at app start.
-    func loadKeyAsync(_ done: (() -> Void)? = nil) {
-        guard !keyLoaded else { done?(); return }
-        guard !Persist.testMode else { keyLoaded = true; done?(); return }
-        guard !loadStarted else { return }
-        loadStarted = true; let acct = aiProvider.account
-        DispatchQueue.global(qos: .utility).async {
-            let k = Keychain.get(account: acct)
-            DispatchQueue.main.async { self.loadingKey = true; self.apiKey = k; self.loadingKey = false; self.keyLoaded = true; done?() }
-        }
-    }
-    func save() {
-        let s = Saved(uin: uin, nick: nick, status: status, sounds: sounds, contacts: contacts, freqEnabled: freqEnabled,
-                      freqMode: freqMode, minutes: minutes, demoFirst: demoFirst, aiEnabled: aiEnabled, history: history, apiModel: apiModel, aiProvider: aiProvider.rawValue, aiModels: aiModels, simpleMode: simpleMode, botInit: botInit, botMin: botMin, botMax: botMax, opts: opts, appName: appName, bridgeEnabled: bridgeEnabled, bridgeLast: bridgeLast, autoAway: autoAway, autoAwayMin: autoAwayMin, autoAwayDND: autoAwayDND, hideDemo: hideDemo, aiDraftIMessage: aiDraftIMessage, bridgeAutoAdd: bridgeAutoAdd, showGroups: showGroups, showReceipts: showReceipts, awayTexts: awayTexts, waEnabled: waEnabled, waAutoAdd: waAutoAdd, aiLocal: aiLocal, aiSummary: aiSummary, autoReplyOn: autoReplyOn, autoReplyText: autoReplyText, autoReplyAI: autoReplyAI, autoReplied: autoReplied)
-        if let d = try? JSONEncoder().encode(s) { Persist.write(d) }
+    @discardableResult func save() -> Bool { Persist.write(snapshot()) }
+    func snapshot() -> Saved {
+        Saved(uin: uin, nick: nick, status: status, sounds: sounds, contacts: contacts, freqEnabled: freqEnabled,
+                      freqMode: freqMode, minutes: minutes, demoFirst: demoFirst, aiEnabled: aiEnabled, history: history, apiModel: apiModel, aiProvider: aiProvider.rawValue, aiModels: aiModels, simpleMode: simpleMode, botInit: botInit, botMin: botMin, botMax: botMax, opts: opts, appName: appName, bridgeEnabled: bridgeEnabled, bridgeLast: bridgeLast, autoAway: autoAway, autoAwayMin: autoAwayMin, autoAwayDND: autoAwayDND, hideDemo: hideDemo, aiDraftIMessage: aiDraftIMessage, bridgeAutoAdd: bridgeAutoAdd, showGroups: showGroups, showReceipts: showReceipts, awayTexts: awayTexts, waEnabled: waEnabled, waAutoAdd: waAutoAdd, aiLocal: aiLocal, aiSummary: aiSummary, autoReplyOn: autoReplyOn, autoReplyText: autoReplyText, autoReplyAI: autoReplyAI, autoReplied: autoReplied, aiHelperTarget: helperTarget, heldAutoReplies: heldAutoReplies)
     }
     static func newUin() -> String { String(Int.random(in: 10_000_000...99_999_999)) }
-    func contact(_ uin: String) -> Contact? { contacts.first { $0.uin == uin } }
+    func contact(_ uin: String) -> Contact? {
+        let matches = contacts.lazy.filter { $0.uin == uin }.prefix(2)
+        return matches.count == 1 ? matches.first : nil
+    }
 
     @discardableResult func add(_ name: String, uin: String = "") -> Contact? {
         let n = name.trimmingCharacters(in: .whitespaces); guard !n.isEmpty else { return nil }
         let u = uin.trimmingCharacters(in: .whitespaces)
-        let c = Contact(name: n, uin: u.isEmpty ? Store.newUin() : u)
+        guard u.isEmpty || (u != self.uin && !contacts.contains { $0.displayNumber == u }) else { return nil }
+        let c = newContact(n, number: u)
         contacts.append(c); online.insert(c.uin); save(); return c
     }
-    func remove(_ uin: String) { contacts.removeAll { $0.uin == uin }; unread[uin] = nil; online.remove(uin); save() }
-    func log(_ uin: String, _ dir: String, _ text: String, _ t: Date = Date(), files: [String]? = nil) {
-        history[uin, default: []].append(Msg(dir: dir, text: text, t: t, files: files))
-        if history[uin]!.count > 500 { history[uin]!.removeFirst() }
+    func remove(_ uin: String) {
+        guard contact(uin) != nil else { return }
+        contacts.removeAll { $0.uin == uin }; unread[uin] = nil; online.remove(uin)
+        attachments[uin] = nil; receipts[uin] = nil; aiDrafts[uin] = nil
+        Delivery.discard(uin)
+        if selected == uin { selected = nil }
+        save()
+    }
+    func log(_ uin: String, _ dir: String, _ text: String, _ t: Date = Date(), files: [String]? = nil, sourceID: String? = nil) {
+        appendMessage(Msg(dir: dir, text: text, t: t, files: files, sourceID: sourceID), to: uin)
+    }
+    private func appendMessage(_ message: Msg, to uin: String) {
+        if receipts[uin] != nil { receipts[uin] = nil }
+        history[uin, default: []].append(message)
+        if let n = history[uin]?.count, n > 500 { history[uin]?.removeFirst(n - 500) }
         save()
     }
     /// Away / N/A / Occupied / Do Not Disturb: no sample messages and no chatbot messages of their own (replies to something you wrote still come).
@@ -340,21 +340,25 @@ final class Store: ObservableObject {
             if now >= windowEnd { planNow() }
         } else if now >= nextAt { deliver(); nextAt = now.addingTimeInterval(Double(minutes) * 60) }
     }
-    func deliver(to chosen: Contact? = nil, text: String? = nil, files: [String]? = nil) {
+    func deliver(to chosen: Contact? = nil, text: String? = nil, files: [String]? = nil, date: Date = Date(), sourceID: String? = nil) {
         if chosen == nil && quiet { return }                                  // scheduled sample message while Away / DND
         guard status != .offline, let c = chosen ?? contacts.filter({ online.contains($0.uin) && !$0.isLive && !(hideDemo && $0.isDemo) }).randomElement() else { return }
         var t = text ?? ""
         if text == nil { var i: Int; repeat { i = Int.random(in: 0..<dummyMessages.count) } while i == lastMsg; lastMsg = i; t = dummyMessages[i] }
-        let m = Msg(dir: "in", text: t, t: Date(), files: files)
+        guard isCurrentRecipient(c) else { return }
+        let m = Msg(dir: "in", text: t, t: date, files: files, sourceID: sourceID)
         unread[c.uin, default: []].append(m)
-        log(c.uin, "in", m.text, m.t, files: files)
+        appendMessage(m, to: c.uin)
+        guard !Persist.testMode else { return }
         Sound.event("message")
         NSApp.requestUserAttention(.informationalRequest)
         // like ICQ: no pop-up, the contact flashes an envelope until you open it (an already open session just keeps running)
     }
     @discardableResult func addBot(_ name: String, persona: String, assistant: Bool = false, initiative: Bool = true, preset: String = "custom") -> Contact? {
         let n = name.trimmingCharacters(in: .whitespaces); guard !n.isEmpty else { return nil }
-        let c = Contact(name: n, uin: Store.newUin(), persona: persona.trimmingCharacters(in: .whitespacesAndNewlines), assistant: assistant, initiative: initiative, preset: preset)
+        var c = newContact(n)
+        c.persona = persona.trimmingCharacters(in: .whitespacesAndNewlines)
+        c.assistant = assistant; c.initiative = initiative; c.preset = preset
         contacts.append(c); online.insert(c.uin); save(); return c
     }
     func editBot(_ uin: String, name: String, persona: String, assistant: Bool, initiative: Bool, preset: String = "custom") {
@@ -369,52 +373,17 @@ final class Store: ObservableObject {
 
     /// The user just sent a message. Simulated contacts answer with a dummy line, but only while they are online;
     /// AI chatbots (always online) answer through the AI if enabled and keyed, otherwise with a dummy line.
-    /// Sends the waiting attachments of a contact: real iMessage contacts through Messages, everyone else just gets a log line.
-    func sendAttachments(_ uin: String) {
-        guard let files = attachments.removeValue(forKey: uin), !files.isEmpty else { return }
-        if let c = contact(uin), let j = c.waJid {
-            guard waEnabled, status != .offline else { return }
-            for f in files { WABridge.shared.sendFile(f, to: j) { err in DispatchQueue.main.async { if let err { notice("WhatsApp could not send \(f.lastPathComponent):\n\(err)") } else { self.log(uin, "out", "", files: [f.path]) } } } }
-        } else if let c = contact(uin), let h = c.bridge {
-            guard bridgeEnabled, status != .offline else { return }
-            for f in files { Bridge.sendFile(f, to: h) { err in DispatchQueue.main.async { if let err { notice("Messages could not send \(f.lastPathComponent):\n\(err)") } else { self.log(uin, "out", "", files: [f.path]) } } } }
-        } else { for f in files { log(uin, "out", "", files: [f.path]) } }
-    }
     func botReply(_ uin: String) {
-        if let c = contact(uin), let j = c.waJid {         // a WhatsApp chat: hand the message to the helper, never auto-answer
-            guard waEnabled else { notice("WhatsApp is off.\nTurn it on in Preferences > Privacy."); return }
-            guard status != .offline else { notice("You are offline."); return }
-            guard let last = history[uin]?.last, last.dir == "out" else { return }
-            aiDrafts[uin] = nil
-            WABridge.shared.send(last.text, to: j) { err in if let err { DispatchQueue.main.async { notice("WhatsApp could not send this message:\n\(err)") } } }
-            return
-        }
-        if let c = contact(uin), let h = c.bridge {       // a real iMessage contact: hand the message to Messages, never auto-answer
-            guard bridgeEnabled else { notice("The Messages bridge is off.\nTurn it on in Preferences > Bridge."); return }
-            guard status != .offline else { notice("You are offline."); return }
-            guard let last = history[uin]?.last, last.dir == "out" else { return }
-            aiDrafts[uin] = nil
-            Bridge.send(last.text, to: h) { err in if let err { notice("Messages could not send this message:\n\(err)") } }
-            return
-        }
-        guard let c = contact(uin), status != .offline else { return }
-        guard let persona = c.persona else {
+        #if DEBUG
+        if Persist.testMode && ProcessInfo.processInfo.environment["ICQ_XP_DEMO"] == nil { return }
+        #endif
+        guard let c = contact(uin), !c.isLive, status != .offline else { return }
+        guard c.isBot else {
             guard online.contains(uin) else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + .random(in: 3.0...8.0)) { if self.online.contains(uin) && self.status != .offline { self.deliver(to: c) } }
             return
         }
-        if aiEnabled && !keyLoaded { loadKeyAsync { self.botReply(uin) }; return }
-        let hist = history[uin] ?? [], key = apiKey, model = apiModel, me = nick
-        if aiEnabled && !key.isEmpty {
-            Task {
-                do {
-                    let text = try await AIChat.reply(nick: c.name, persona: persona, user: me, history: hist, key: key, model: model, assistant: c.isAssistant, preset: Presets.get(c.preset))
-                    DispatchQueue.main.asyncAfter(deadline: .now() + .random(in: 1.0...2.5)) { self.deliver(to: c, text: text) }
-                } catch { DispatchQueue.main.async { notice("AI chat error (\(c.name)): \(error.localizedDescription)") } }
-            }
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + .random(in: 2.0...5.0)) { self.deliver(to: c) }
-        }
+        runBot(c, initiate: false)
     }
 
     // MARK: Messages bridge
@@ -431,123 +400,61 @@ final class Store: ObservableObject {
         switch Bridge.checkAccess() {
         case .ok:
             bridgeStatus = "Connected to Messages"
-            if bridgeLast == 0, let top = Bridge.maxRowID() { bridgeLast = top; save() }       // never import old history
+            if bridgeLast == 0 {
+                guard let top = Bridge.maxRowID() else {
+                    bridgeStatus = "Could not read the latest message ID. Reconnect Messages to retry."
+                    return
+                }
+                bridgeLast = top
+                save()
+            }
             bridgeTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.bridgePoll() }
         case .noFullDiskAccess: bridgeStatus = "Needs Full Disk Access (System Settings > Privacy & Security)"
         case .missing: bridgeStatus = "Messages database not found"
         }
     }
-    func stopBridge() { bridgeTimer?.invalidate(); bridgeTimer = nil }
+    func stopBridge() { bridgeTimer?.invalidate(); bridgeTimer = nil; receipts.removeAll() }
     private func bridgePoll() {
-        guard !polling, status != .offline, contacts.contains(where: \.isLive) else { return }
-        polling = true; let after = bridgeLast
+        guard bridgeEnabled, !polling, status != .offline, bridgeAutoAdd || contacts.contains(where: \.isIM) else { return }
+        polling = true
+        let after = bridgeLast, policy = inboxPolicy
         let pending = contacts.compactMap { c -> (String, String, Int)? in
-            // Messages marks a message read within seconds when its window is open: only messages that have been shown here for 2 minutes are synced
-            guard let h = c.bridge, c.isIM, !c.isGroup, let q = unread[c.uin], !q.isEmpty, q.allSatisfy({ Date().timeIntervalSince($0.t) > 120 }) else { return nil }; return (c.uin, h, q.count)
+            // Messages may mark a message read as soon as its window opens.
+            guard let h = c.bridge, c.isIM, !c.isGroup, isCurrentRecipient(c), let q = unread[c.uin],
+                  !q.isEmpty, q.allSatisfy({ Date().timeIntervalSince($0.t) > 120 }) else { return nil }
+            return (c.uin, h, q.count)
         }
-        // 1:1 chats whose newest message is mine: look up delivered / read
-        let wantReceipts = showReceipts ? contacts.compactMap { c -> (String, String)? in
-            guard let h = c.bridge, c.isIM, !c.isGroup, history[c.uin]?.last?.dir == "out" else { return nil }; return (c.uin, h) } : []
+        let wantReceipts = showReceipts ? contacts.compactMap { c -> (String, String, String)? in
+            guard let h = c.bridge, c.isIM, !c.isGroup, isCurrentRecipient(c), let last = history[c.uin]?.last,
+                  last.dir == "out", let source = last.sourceID, source.hasPrefix("im:") else { return nil }
+            return (c.uin, h, source)
+        } : []
         DispatchQueue.global(qos: .utility).async {
-            let msgs = Bridge.incoming(after: after)
-            let states = pending.map { ($0.0, Bridge.unreadAmongLatest(handle: $0.1, n: $0.2)) }
-            let rc: [(String, (state: Int, date: Date)?)] = wantReceipts.map { ($0.0, Bridge.receipt(handle: $0.1)) }
+            let batch = Bridge.incoming(after: after, policy: policy)
+            let states = pending.map { ($0.0, $0.2, Bridge.unreadAmongLatest(handle: $0.1, n: $0.2)) }
+            let rc = wantReceipts.map { ($0.0, $0.2, Bridge.receipt(handle: $0.1, sourceID: $0.2)) }
             DispatchQueue.main.async {
                 self.polling = false
-                for (u, r) in rc { if let r { self.receipts[u] = Store.receiptText(r.state, r.date) } else { self.receipts[u] = nil } }
-                // read in the Messages app (on this Mac or another device) = read here as well
+                guard self.bridgeEnabled, self.bridgeTimer != nil, self.status != .offline,
+                      self.bridgeLast == after, self.inboxPolicy == policy else { return }
+                var receipts = [String: String]()
+                if self.showReceipts {
+                    for (id, source, result) in rc {
+                        if let result, self.history[id]?.last?.sourceID == source {
+                            receipts[id] = Store.receiptText(result.state, result.date)
+                        }
+                    }
+                }
+                if receipts != self.receipts { self.receipts = receipts }
                 var changed = false
-                for (u, k) in states { if let cur = self.unread[u]?.count, k < cur { self.unread[u] = k == 0 ? nil : Array(self.unread[u]!.suffix(k)); changed = true } }
+                for (id, count, newCount) in states {
+                    if let cur = self.unread[id], cur.count == count, newCount < count {
+                        self.unread[id] = newCount == 0 ? nil : Array(cur.suffix(newCount))
+                        changed = true
+                    }
+                }
                 if changed { ICQ.refreshTray() }
-                guard let top = msgs.last?.rowid else { return }
-                self.bridgeLast = top; self.save()
-                var touched: [Contact] = []
-                for m in msgs {
-                    if m.group {   // group messages only go to the matching group chat, never into someone's 1:1 chat
-                        guard self.showGroups, let g = m.chatGuid, let gc = self.contacts.first(where: { $0.bridge == "group:" + g }) else { continue }
-                        self.deliver(to: gc, text: self.groupText(m.handle, m.text, mine: false), files: m.files.isEmpty ? nil : m.files)
-                        continue
-                    }
-                    var contact = self.contacts.first(where: { $0.isIM && !$0.isGroup && ($0.bridge.map { Bridge.same($0, m.handle) } ?? false) })
-                    if contact == nil, self.bridgeAutoAdd, m.imessage, !m.group, !m.handle.isEmpty {   // a new sender: create the contact (named from your Contacts if possible)
-                        contact = self.addBridgeContact(m.handle, handle: m.handle, importRecent: false)
-                        if let c = contact { self.nameFromContacts(c) }
-                    }
-                    if let c = contact { self.deliver(to: c, text: m.text, files: m.files.isEmpty ? nil : m.files); if !touched.contains(c) { touched.append(c) }; self.maybeAutoReply(c, m) }
-                }
-                touched.forEach { self.prepareDraft(for: $0) }
-            }
-        }
-    }
-    /// AI reply draft for an iMessage contact (only if switched on in Preferences > AI Chat): stored as text for the reply window, never sent.
-    func prepareDraft(for c: Contact, force: Bool = false) {
-        if force && !aiEnabled { notice("Turn on AI Chat in Preferences first."); return }
-        guard aiEnabled, !c.isGroup, force || (aiDraftIMessage && c.isLive), !drafting.contains(c.uin) else { return }
-        withEngine(retry: { self.prepareDraft(for: c, force: force) }) {
-        if force { regen.insert(c.uin) }   // the send window replaces its text with this draft
-        drafting.insert(c.uin)
-        let hist = history[c.uin] ?? [], key = apiKey, model = apiModel, me = nick
-        Task {
-            do {
-                let text = try await AIChat.draft(contact: c.name, user: me, history: hist, key: key, model: model)
-                DispatchQueue.main.async { self.drafting.remove(c.uin); self.aiDrafts[c.uin] = text }
-            } catch {
-                DispatchQueue.main.async {
-                    self.drafting.remove(c.uin)
-                    if Date().timeIntervalSince(self.lastDraftError) > 60 { self.lastDraftError = Date(); notice("The AI reply draft for \(c.name) failed:\n\(error.localizedDescription)") }
-                }
-            }
-        }
-        }
-    }
-
-    // MARK: helper features on top of the engine (on-device model or API)
-    /// Runs `run` when text can be generated: with the on-device model, or with the API key (loaded first when needed).
-    func withEngine(retry: @escaping () -> Void, run: () -> Void) {
-        if aiLocal && LocalAI.available { run(); return }
-        if !keyLoaded { loadKeyAsync { retry() }; return }
-        guard !apiKey.isEmpty else { return }
-        run()
-    }
-    /// Automatic away reply: only to contacts that were allowed ("Allow auto-reply"), once per 6 hours, only 1:1 iMessage, only for messages that arrived after the status was set.
-    func maybeAutoReply(_ c: Contact, _ m: Bridge.Incoming) {
-        let now = Date().timeIntervalSince1970
-        guard let h = c.bridge, AutoReplyRule.allows(enabled: autoReplyOn, quiet: quiet, contactAllowed: c.autoReply == true, imessage: m.imessage, group: m.group,
-                                                   msgDate: m.date, statusSince: statusSince, lastReply: autoReplied[c.uin], now: now) else { return }
-        autoReplied[c.uin] = now; save()
-        // my own message for this status (edited in the status window) is what people get; otherwise the text from Preferences > Privacy
-        var fallback = awayTexts[status.rawValue] ?? autoReplyText
-        if !fallback.lowercased().contains("automatic reply") { fallback += " (automatic reply)" }
-        let statusText = status.menuLabel, me = nick
-        func send(_ t: String) {
-            Bridge.send(t, to: h) { err in DispatchQueue.main.async {
-                if let err { notice("The automatic reply to \(c.name) could not be sent:\n\(err)") } else { self.log(c.uin, "out", "↩︎ " + t) }
-            } }
-        }
-        if autoReplyAI && aiEnabled {
-            withEngine(retry: { self.maybeAutoReply(c, m) }) { [key = apiKey, model = apiModel] in
-                Task {
-                    let t = (try? await AIChat.awayReply(contact: c.name, user: me, incoming: m.text, status: statusText, key: key, model: model)) ?? fallback
-                    DispatchQueue.main.async { send(t) }
-                }
-            }
-        } else { send(fallback) }
-    }
-    /// "What did I miss": one line per unread iMessage chat.
-    func summarizeUnread(manual: Bool = false) {
-        let chats = contacts.compactMap { c -> String? in
-            guard c.isLive, let q = unread[c.uin], !q.isEmpty else { return nil }
-            return "Chat with \(c.name):\n" + q.suffix(8).map { "- " + $0.text }.joined(separator: "\n")
-        }
-        guard !chats.isEmpty else { if manual { notice("There are no unread iMessages.") }; return }
-        guard aiEnabled else { if manual { notice("Turn on AI Chat in Preferences first.") }; return }
-        withEngine(retry: { self.summarizeUnread(manual: manual) }) { [key = apiKey, model = apiModel] in
-            let text = String(chats.joined(separator: "\n\n").prefix(4000))
-            Task {
-                do {
-                    let s = try await AIChat.summarize(text, key: key, model: model)
-                    DispatchQueue.main.async { retroBox("While you were away", s, icon: "info32") }
-                } catch { DispatchQueue.main.async { if manual { notice("The summary failed:\n\(error.localizedDescription)") } } }
+                if let batch { self.commitInbox(batch) }
             }
         }
     }
@@ -560,54 +467,56 @@ final class Store: ObservableObject {
     }
     @discardableResult func addBridgeContact(_ name: String, handle: String, importRecent: Bool = true) -> Contact? {
         let n = name.trimmingCharacters(in: .whitespaces), h = handle.trimmingCharacters(in: .whitespaces)
-        guard !n.isEmpty, !h.isEmpty else { return nil }
-        let c = Contact(name: n, uin: Store.newUin(), bridge: h)
+        guard !n.isEmpty, Bridge.canonical(h) != nil,
+              !contacts.contains(where: { $0.isIM && !$0.isGroup && Bridge.same($0.bridge ?? "", h) }) else { return nil }
+        let c = newContact(n, bridge: h)
         contacts.append(c); online.insert(c.uin); save()
-        if importRecent { DispatchQueue.global(qos: .utility).async {      // fill the history with the last 5 iMessages (needs Full Disk Access; silently skipped otherwise)
-            let recent = Bridge.recent(handle: h, limit: 5)
-            guard !recent.isEmpty else { return }
-            DispatchQueue.main.async { self.history[c.uin] = recent.map { Msg(dir: $0.fromMe ? "out" : "in", text: $0.text, t: $0.date, files: $0.files.isEmpty ? nil : $0.files) }; self.save() }
-        } }
+        if importRecent, !Persist.testMode {
+            DispatchQueue.global(qos: .utility).async {
+                let recent = Bridge.recent(handle: h, limit: 5)
+                DispatchQueue.main.async { self.mergeRecent(recent, for: c) }
+            }
+        }
         return c
     }
 
     /// A message from the WhatsApp helper: only chats you imported are shown; everything else is dropped.
     func waIncoming(_ m: WAMessage) {
-        guard waEnabled else { return }
-        // a chat may have been saved under its phone-number form or its LID form: either matches
-        var found = contacts.first(where: { $0.bridge == "wa:" + m.jid || (!m.alt.isEmpty && $0.bridge == "wa:" + m.alt) })
-        if found == nil, waAutoAdd, !m.group, !m.fromMe, m.jid.hasSuffix("@s.whatsapp.net") { found = addWAContact(m.name.isEmpty ? WAProtocol.number(m.jid) : m.name, jid: m.jid) }
-        guard let c = found else { WABridge.shared.ignored = (m.name.isEmpty ? WAProtocol.number(m.jid) : m.name) + (m.group ? " (group)" : ""); return }
-        if m.fromMe {   // written on another device: only the history gets it (our own sends are logged when they are made)
-            if history[c.uin]?.last(where: { $0.dir == "out" }).map({ $0.text == m.text && Date().timeIntervalSince($0.t) < 60 }) == true { return }
-            log(c.uin, "out", m.text, m.date, files: m.files.isEmpty ? nil : m.files); return
+        guard let admission = waAdmission(m) else { return }
+        let found: Contact?
+        switch admission {
+        case .existing(let id): found = contact(id)
+        case .add(let jid): found = addWAContact(m.name.isEmpty ? WAProtocol.number(jid) : m.name, jid: jid)
+        }
+        guard let c = found else { return }
+        if m.fromMe {
+            // Local echoes and messages from other devices can have identical text.
+            let sourceID = m.id.isEmpty ? nil : "wa:" + m.id
+            if let sourceID, history[c.uin]?.contains(where: { $0.sourceID == sourceID }) == true { return }
+            log(c.uin, "out", m.text, m.date, files: m.files.isEmpty ? nil : m.files, sourceID: sourceID)
+            return
         }
         let who = m.name.isEmpty ? WAProtocol.number(m.from.contains("@") ? m.from : m.from + "@s.whatsapp.net") : m.name
         let text = m.group ? (m.text.isEmpty ? "" : who + ": " + m.text) : m.text
-        deliver(to: c, text: text, files: m.files.isEmpty ? nil : m.files)
-    }
-    /// An explicit user action (Forward, Request Chat): writes `text` (and files) to a contact like the send window does.
-    func sendText(to uin: String, _ text: String, files: [String] = []) {
-        if !text.isEmpty { log(uin, "out", text); Sound.play("msgsent"); botReply(uin) }
-        if !files.isEmpty { attachments[uin] = files.map { URL(fileURLWithPath: $0) }; sendAttachments(uin) }
+        deliver(to: c, text: text, files: m.files.isEmpty ? nil : m.files, date: m.date, sourceID: "wa:" + m.id)
     }
     @discardableResult func addWAContact(_ name: String, jid: String) -> Contact? {
+        guard let jid = WAAdmission.canonical(jid),
+              !contacts.contains(where: { $0.waJid.flatMap(WAAdmission.canonical) == jid }) else { return nil }
         let key = "wa:" + jid
-        guard !contacts.contains(where: { $0.bridge == key }) else { return nil }
-        let c = Contact(name: name, uin: Store.newUin(), bridge: key)
+        let c = newContact(name, bridge: key)
         contacts.append(c); online.insert(c.uin); save(); return c
     }
     /// A group chat as a contact (bridge = "group:<guid>"); the last 5 messages are loaded, incoming ones prefixed with the sender.
     @discardableResult func addGroupContact(_ name: String, guid: String) -> Contact? {
         let key = "group:" + guid
-        guard !contacts.contains(where: { $0.bridge == key }) else { return nil }
-        let c = Contact(name: name, uin: Store.newUin(), bridge: key)
+        guard showGroups, !guid.isEmpty, !contacts.contains(where: { $0.bridge == key }) else { return nil }
+        let c = newContact(name, bridge: key)
         contacts.append(c); online.insert(c.uin); save()
-        DispatchQueue.global(qos: .utility).async {
-            let recent = Bridge.recentGroup(guid: guid, limit: 5)
-            guard !recent.isEmpty else { return }
-            DispatchQueue.main.async {
-                self.history[c.uin] = recent.map { Msg(dir: $0.fromMe ? "out" : "in", text: self.groupText($0.from, $0.text, mine: $0.fromMe), t: $0.date, files: $0.files.isEmpty ? nil : $0.files) }; self.save()
+        if !Persist.testMode {
+            DispatchQueue.global(qos: .utility).async {
+                let recent = Bridge.recentGroup(guid: guid, limit: 5)
+                DispatchQueue.main.async { self.mergeRecent(recent, for: c) }
             }
         }
         return c
@@ -615,7 +524,8 @@ final class Store: ObservableObject {
     /// "Sender: text" for group messages (sender named from the contact list, else the handle).
     func groupText(_ handle: String, _ text: String, mine: Bool) -> String {
         if mine || handle.isEmpty { return text }
-        let who = contacts.first(where: { $0.isIM && !$0.isGroup && ($0.bridge.map { Bridge.same($0, handle) } ?? false) })?.name ?? handle
+        let matches = contacts.filter { $0.isIM && !$0.isGroup && Bridge.same($0.bridge ?? "", handle) }
+        let who = matches.count == 1 ? matches[0].name : handle
         return text.isEmpty ? "" : who + ": " + text
     }
 
@@ -641,17 +551,7 @@ final class Store: ObservableObject {
             botNext[c.uin] = now.addingTimeInterval(gap(first: false)); botInitiate(c)
         }
     }
-    func botInitiate(_ c: Contact) {
-        guard let persona = c.persona, status != .offline, !quiet else { return }
-        if aiEnabled && !keyLoaded { loadKeyAsync { self.botInitiate(c) }; return }
-        guard aiEnabled, !apiKey.isEmpty else { deliver(to: c); return }
-        let hist = history[c.uin] ?? [], key = apiKey, model = apiModel, me = nick
-        Task {
-            if let text = try? await AIChat.reply(nick: c.name, persona: persona, user: me, history: hist, key: key, model: model, assistant: c.isAssistant, initiate: true, preset: Presets.get(c.preset)) {
-                DispatchQueue.main.async { self.deliver(to: c, text: text) }   // background failures stay silent
-            }
-        }
-    }
+    func botInitiate(_ c: Contact) { runBot(c, initiate: true) }
     var unreadCount: Int { unread.values.reduce(0) { $0 + $1.count } }
 }
 
@@ -663,7 +563,9 @@ enum Sound { // sound files of the active theme / built-in set
     static let defaults = ["online": "hello", "message": "chime", "chat": "pop", "url": "ping", "file": "drop", "external": "bell", "phone": "ring", "contact": "tick"]
     static func file(for event: String) -> String {
         if let u = (UserDefaults.standard.dictionary(forKey: "snd_files") as? [String: String])?[event], Assets.resource("sounds", u + ".wav") != nil { return u }
-        return Assets.active?.pack.sounds?[event] ?? defaults[event] ?? event
+        if let file = Assets.active?.pack.sounds?[event] { return file }
+        if Theme.isXP && event == "message" { return "xp_message" }
+        return defaults[event] ?? event
     }
     static func setFile(_ f: String, for event: String) {
         var d = (UserDefaults.standard.dictionary(forKey: "snd_files") as? [String: String]) ?? [:]; d[event] = f; UserDefaults.standard.set(d, forKey: "snd_files")
@@ -673,11 +575,12 @@ enum Sound { // sound files of the active theme / built-in set
     static func setOn(_ e: String, _ v: Bool) { UserDefaults.standard.set(v, forKey: e == "message" ? "snd_message" : "snd_on_" + e) }
     static func event(_ e: String) { if isOn(e) { play(file(for: e)) } }
     static func play(_ name: String) {
-        let s = Store.shared; guard s.sounds, s.status != .dnd else { return }
+        let s = Store.shared; guard !Persist.testMode, s.sounds, s.status != .dnd else { return }
         if hold[name] != nil, !Attach.typeSound { return }
         if let h = hold[name], let t = last[name], Date().timeIntervalSince(t) < h { return }
         last[name] = Date()
-        if let f = Assets.resource("sounds", name + ".wav"), let snd = NSSound(contentsOfFile: f, byReference: false) { live.append(snd); snd.play(); if live.count > 12 { live.removeFirst() } }
+        let clip = name == "startup" && Theme.isXP && Assets.active == nil ? "xp_startup" : name
+        if let f = Assets.resource("sounds", clip + ".wav"), let snd = NSSound(contentsOfFile: f, byReference: false) { live.append(snd); snd.play(); if live.count > 12 { live.removeFirst() } }
     }
 }
 

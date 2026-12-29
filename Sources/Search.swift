@@ -10,8 +10,8 @@ enum Finder {
         let t = query.trimmingCharacters(in: .whitespaces).lowercased()
         guard t.count >= 2 else { return [] }
         func has(_ x: String?) -> Bool { x?.lowercased().contains(t) ?? false }
-        var out = contacts.filter { has($0.name) || has($0.uin) || has($0.email) || has($0.phone) || has($0.notes) || (!$0.isGroup && has($0.bridge)) }
-            .map { FindHit(uin: $0.uin, title: $0.name, detail: "Contact" + ($0.bridge.map { $0.hasPrefix("group:") ? " · group" : " · " + $0 } ?? " · " + $0.uin), date: nil) }
+        var out = contacts.filter { has($0.name) || has($0.displayNumber) || has($0.email) || has($0.phone) || has($0.notes) || (!$0.isGroup && has($0.bridge)) }
+            .map { FindHit(uin: $0.uin, title: $0.name, detail: "Contact" + ($0.bridge.map { $0.hasPrefix("group:") ? " · group" : " · " + $0 } ?? " · " + $0.displayNumber), date: nil) }
         var msgs: [FindHit] = []
         for c in contacts { for m in (history[c.uin] ?? []) where m.text.lowercased().contains(t) {
             msgs.append(FindHit(uin: c.uin, title: c.name, detail: (m.dir == "out" ? "Me: " : "") + m.text.replacingOccurrences(of: "\n", with: " "), date: m.t))

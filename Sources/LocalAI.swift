@@ -4,7 +4,7 @@ import FoundationModels
 #endif
 
 /// Apple's on-device language model (Apple Intelligence, macOS 26+): private and without an API key. Optional engine for drafts,
-/// translation, summaries and auto-replies; chatbots keep using the Anthropic API.
+/// summaries and auto-replies. Chatbots keep using the selected API.
 enum LocalAI {
     static var status: String {
         #if canImport(FoundationModels)
@@ -18,7 +18,7 @@ enum LocalAI {
         return "needs macOS 26 or newer"
     }
     static var available: Bool { status == "available" }
-    /// nil = the on-device model cannot be used (the caller falls back to the API).
+    /// An unavailable model stops the helper. The local route never falls back to an API.
     static func generate(system: String, prompt: String) async throws -> String? {
         #if canImport(FoundationModels)
         if #available(macOS 26.0, *), case .available = SystemLanguageModel.default.availability {

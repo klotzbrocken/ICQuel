@@ -1,30 +1,47 @@
 # ICQuel
 
-A retro-styled instant-messenger companion for macOS: a native Swift/SwiftUI app that looks and feels like a late-90s messenger.
-It is a local click-dummy by default (sample messages, no network). Optionally it can connect AI chatbots and your iMessage conversations.
+A retro-styled instant-messenger companion for macOS: a native Swift/SwiftUI app with interfaces from the late 1990s and early 2000s.
+It starts with local sample conversations. You can connect AI chatbots, iMessage and WhatsApp. Review [the audit](AUDIT.md) before enabling real conversations or AI helpers.
 
 | Windows classic | Aqua | macOS classic | Modern |
 |---|---|---|---|
 | ![](screenshots/windows-classic-main.png) | ![](screenshots/aqua-main.png) | ![](screenshots/macos-classic-main.png) | ![](screenshots/modern-main.png) |
 
-**Download:** [latest release](https://github.com/klotzbrocken/ICQuel/releases/latest) (DMG, signed and notarized; updates inside the app via Sparkle).
+### Windows XP · MSN Messenger
+
+Choose **Theme → Windows XP · MSN Messenger** in the macOS menu bar. The XP theme takes its layout from [MSN Messenger 7.5](https://msn-messenger-7-5.en.lo4d.com/screenshots). It runs natively on macOS and uses the same local profile and optional chat services as ICQuel. It does not connect to MSN or ask for a Microsoft password.
+
+| Contact list | Conversation |
+|---|---|
+| ![Contact list and status](screenshots/windows-xp-main.png) | ![Messenger conversation with two display pictures](screenshots/windows-xp-message.png) |
+
+Double-click a contact to chat. Enter sends, Shift+Enter inserts a line break. Use the drop-down by your name for status, click your display picture to change it, or use **File → Sign Out** to return to the local sign-in view. **Handwrite** lets you send a sketch as a PNG. **Games** includes local Tic-Tac-Toe. See [theme details and limitations](THEMES.md).
+
+The XP theme is available in this working tree. See [Build](#build) to try it locally. The [published releases](https://github.com/klotzbrocken/ICQuel/releases/latest) are separate.
 
 ## Features
-- Five built-in themes: Retro (Windows 98 style), Aqua, Classic Mac (Mac OS 8/9 style), Modern Mac (light/dark); resizable windows, any ID/nickname (visual only).
+- Five built-in themes include Retro (Windows 98 style), Windows XP (Messenger), Aqua, Classic Mac (Mac OS 8/9 style) and Modern Mac (light/dark). Windows are resizable. Your ID and nickname are visual only.
 - Sample messages at random or fixed intervals, per-event sounds (own synthesised sounds).
 - **AI chatbots** (optional, your own Anthropic or OpenAI API key, stored in the macOS keychain; the model is picked from the provider's live list): presets, assistant mode, bots that start chats on their own, always online. Optional helpers on iMessage chats: reply drafts (never sent), "What did I miss" summaries, an optional away auto-reply with guardrails, and Apple's on-device model where available.
-- **Messages bridge** (optional): shows iMessage conversations (and, if you switch it on, group chats) of contacts you add, with pictures, GIFs and files, and delivered / read status of your messages. Needs Full Disk Access (read) and Automation for Messages (send); only the contacts you add are read.
-- **WhatsApp** (experimental, off by default): links like WhatsApp Web through the open-source Baileys library (unofficial, WhatsApp may block accounts that use it; a second number is safer). The Node.js runtime is downloaded once, with checksum, when you switch it on.
+- **Messages bridge** requires Full Disk Access for reading and Automation to send via Messages. ICQuel checks routing metadata before fetching text and file paths for approved iMessage conversations. New direct chats can be added automatically if you enable that option. Groups need explicit import. Delivery and read status require an exact message ID. A local AppleScript handoff does not supply one.
+- **WhatsApp** is experimental and disabled by default. This unofficial Baileys bridge needs Node.js, which the app downloads once. It requests per-message approval from ICQuel before downloading media. Groups require manual import. Consider using a second number.
 - **Chat extras**: GIF search ([Powered by GIPHY](https://giphy.com)), pictures from the Photos library, files; Find across all messages, ActiveList, Forward, Request Chat, Random Chat (an AI chatbot with a random persona), away messages per status, contact notes; `icquel://status/dnd` lets a macOS Focus set the status.
 - **Preferences > Privacy** collects every permission and every feature that sends text somewhere, with an explanation of what goes where. Preferences apply immediately.
 - **Themes**: import theme packs (folder or zip with `theme.json`), see [THEMES.md](THEMES.md). Updates through Sparkle, see [UPDATES.md](UPDATES.md).
 - Menu-bar item: click opens the app, right click shows status, alerts, settings, Dock icon on/off, quit.
 
 ## Build
-macOS 13+, Xcode command line tools. `./build.sh` builds a universal app (ad-hoc signed). `./notarize.sh` builds with a Developer ID, notarises and staples (needs a `notarytool` keychain profile). Artwork and sounds are generated by `python3 tools/gen_assets.py`. The WhatsApp helper is bundled from `tools/wa-bridge` (needs `npm` and a network connection once; the build continues without it). `tools/test.sh` runs the logic checks, `tools/qa.sh` renders every window in all themes, [QA.md](QA.md) lists what needs a human.
+macOS 13+, Xcode command line tools. `./build.sh` builds a universal app (ad-hoc signed). `./notarize.sh` builds with a Developer ID, notarises and staples (needs a `notarytool` keychain profile). Artwork and sounds are generated by `tools/gen_assets.py`, `tools/gen_xp.py` and `tools/gen_xp_sounds.py` with Python, Pillow and NumPy. The WhatsApp helper is bundled from `tools/wa-bridge` (needs `npm` and a network connection once; only local builds without `ICQ_REQUIRE_WA=1` may skip the helper). `tools/test.sh` runs the logic checks, `tools/qa.sh` renders every window in all themes, [QA.md](QA.md) lists what needs a human.
+
+## Audit
+
+[Audit of the imported 1.1 source (German)](AUDIT.md) covers data handling, delivery, persistence, theme import and QA. It lists the implemented fixes and regression tests for all 13 findings.
 
 ## Notes
-- Everything is local. The only network traffic is what you enable yourself: AI requests to the provider you picked (Anthropic or OpenAI), GIF searches (Giphy), the WhatsApp link and the one-time Node.js download (only if you switch WhatsApp on), and Sparkle update checks.
+- Sparkle checks for updates. Optional features use GIPHY, WhatsApp, a one-time Node.js download and AI providers. With local processing selected, iMessage helpers stop if the on-device model is unavailable. Separate chatbot conversations still use the chosen cloud provider.
+- Older iMessage cloud permissions need confirmation again in Preferences → Privacy. This also applies when changing cloud providers or switching from local processing to a provider. If an automatic reply has an uncertain outcome, check Messages before using **Resume replies**.
+- All themes retain unsent text and attachments in memory until you quit, remove the contact or explicitly discard the draft. On a partial failure only the unconfirmed parts remain. Check the recipient service before retrying an ambiguous handoff.
+- If the local profile cannot be opened, ICQuel offers to restore a valid backup. It preserves a copy of the damaged file. If neither copy is readable it quits without overwriting the files.
 - AI chatbots play a chat friend by default and do not announce that they are an AI; use assistant mode for plain AI answers.
 - ICQuel is an independent fan project. It is not affiliated with or endorsed by the owners of ICQ or any other messenger, and it ships no original assets. "Fan Made" themes that people import themselves are made by fans and are not part of this repository.
 - Licence: BSD 3-Clause, see [LICENSE](LICENSE). The bundled Sparkle framework is MIT licensed (`Vendor/Sparkle/LICENSE`).

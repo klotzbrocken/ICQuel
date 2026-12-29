@@ -1,12 +1,13 @@
+import Combine
 import SwiftUI
 import AppKit
 
 /// Visual themes. "classic" is the 1999 Windows client (pixel layout, Win98 chrome); "platinum" and "aqua" use the same layout with Mac OS 8/9
 /// resp. Mac OS X Aqua window chrome and controls; "modern" uses real macOS windows and controls.
 enum Theme: String, CaseIterable {
-    case classic, modern, aqua, platinum
+    case classic, modern, aqua, platinum, xp
     var title: String {
-        switch self { case .classic: return "\(App.name) Retro"; case .modern: return "\(App.name) Modern Mac"; case .aqua: return "\(App.name) Aqua"; case .platinum: return "\(App.name) Classic Mac" }
+        switch self { case .xp: return "Windows XP · MSN Messenger"; case .classic: return "\(App.name) Retro"; case .modern: return "\(App.name) Modern Mac"; case .aqua: return "\(App.name) Aqua"; case .platinum: return "\(App.name) Classic Mac" }
     }
     private static var cache: Theme?
     static var current: Theme {
@@ -19,10 +20,11 @@ enum Theme: String, CaseIterable {
         }
         set { cache = newValue; UserDefaults.standard.set(newValue.rawValue, forKey: "theme") }
     }
+    static var isXP: Bool { current == .xp }
     static var isModern: Bool { current == .modern }
-    static var skin: Skin { switch current { case .aqua: return .aqua; case .platinum: return .platinum; default: return .win98 } }
+    static var skin: Skin { switch current { case .xp: return .xp; case .aqua: return .aqua; case .platinum: return .platinum; default: return .win98 } }
 }
-enum Skin { case win98, platinum, aqua }
+enum Skin { case win98, platinum, aqua, xp }
 
 // MARK: native menus / alerts (modern theme)
 func nativeMenu(_ items: [RMItem]) -> NSMenu {
@@ -166,45 +168,58 @@ struct ModernMain: View {
 struct SessionView: View {
     let uin: String
     @ObservedObject var s = Store.shared
-    @State private var text: String
+    @ObservedObject private var draft: Delivery
     static let size = CGSize(width: 560, height: 460)
-    init(uin: String) { self.uin = uin; _text = State(initialValue: Store.shared.aiDrafts[uin] ?? "") }   // an AI draft (never sent by the app) is put into the edit box
+    init(uin: String) {
+        self.uin = uin
+        _draft = ObservedObject(wrappedValue: Delivery.forContact(uin))
+    }
     var body: some View {
-        let c = s.contact(uin) ?? Contact(name: "?", uin: uin), h = (s.history[uin] ?? []).suffix(300)
+        let c = s.contact(uin) ?? Contact(name: "?", uin: uin)
         VStack(spacing: 10) {
-            ScrollViewReader { p in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(h.enumerated()), id: \.offset) { _, m in
-                            let mine = m.dir == "out", col: Color = mine ? .blue : .red
-                            VStack(alignment: .leading, spacing: 4) {
-                            if !m.text.isEmpty || (m.files ?? []).isEmpty { (Text("[\(hhmm(m.t))] ").foregroundColor(col) + Text(mine ? s.uin : c.name).fontWeight(mine ? .regular : .bold).foregroundColor(col) + Text(": ").foregroundColor(col) + Text(m.text).foregroundColor(.primary))
-                                .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
-                            if let f = m.files, !f.isEmpty { if m.text.isEmpty { (Text("[\(hhmm(m.t))] ").foregroundColor(col) + Text(mine ? s.uin : c.name).fontWeight(mine ? .regular : .bold).foregroundColor(col) + Text(":").foregroundColor(col)) }; AttachList(files: f) }
-                            }
+            Transcript(uin: uin, limit: 300) { messages in
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(messages) { m in
+                        let mine = m.dir == "out", col: Color = mine ? .blue : .red
+                        VStack(alignment: .leading, spacing: 4) {
+                        if !m.text.isEmpty || (m.files ?? []).isEmpty { (Text("[\(hhmm(m.t))] ").foregroundColor(col) + Text(mine ? s.uin : c.name).fontWeight(mine ? .regular : .bold).foregroundColor(col) + Text(": ").foregroundColor(col) + Text(m.text).foregroundColor(.primary))
+                            .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
+                        if let f = m.files, !f.isEmpty { if m.text.isEmpty { (Text("[\(hhmm(m.t))] ").foregroundColor(col) + Text(mine ? s.uin : c.name).fontWeight(mine ? .regular : .bold).foregroundColor(col) + Text(":").foregroundColor(col)) }; AttachList(files: f) }
                         }
-                        if s.showReceipts, h.last?.dir == "out", let r = s.receipts[uin] { Text(r).font(.caption).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .trailing) }
-                        Color.clear.frame(height: 1).id("end")
-                    }.padding(10)
-                }.background(Color(nsColor: .textBackgroundColor)).overlay(Rectangle().stroke(Color(white: 0.7)))
-                .onAppear { p.scrollTo("end") }.onChange(of: h.count) { _ in p.scrollTo("end") }
-            }
+                    }
+                    if s.showReceipts, messages.last?.id == s.history[uin]?.last?.id, messages.last?.dir == "out",
+                       let receipt = s.receipts[uin] {
+                        Text(receipt).font(.caption).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                }.padding(10)
+            }.background(Color(nsColor: .textBackgroundColor)).overlay(Rectangle().stroke(Color(white: 0.7)))
             if s.drafting.contains(uin) { Text("AI is preparing a reply draft…").font(.caption).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading) }
             if s.aiDrafts[uin] != nil { Text("AI draft: check and edit it. Nothing is sent until you press Send.").font(.caption).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading) }
-            HStack(spacing: 8) {
-                TextField("", text: $text).textFieldStyle(.roundedBorder).onSubmit(send)
-                Button("☺") { text += " :-)" }.help("Insert a smiley")
+            if let error = draft.error {
+                Text(error).font(.caption).foregroundColor(.red).lineLimit(3).help(error).frame(maxWidth: .infinity, alignment: .leading)
             }
-            HStack { Spacer(); Button("Send", action: send).keyboardShortcut(.defaultAction); Button("Close") { WinMgr.shared.close("sess" + uin) }.keyboardShortcut(.cancelAction) }
+            if let files = s.attachments[uin], !files.isEmpty {
+                HStack {
+                    Text(files.map(\.lastPathComponent).joined(separator: ", ")).lineLimit(1)
+                    Spacer()
+                    Button("Remove") { s.attachments[uin] = nil }.disabled(draft.sending)
+                }
+            }
+            HStack(spacing: 8) {
+                TextField("", text: $draft.text).textFieldStyle(.roundedBorder).onSubmit { draft.send() }
+                Button("☺") { draft.text += " :-)" }.help("Insert a smiley")
+                Button { popMenu(Attach.moreItems(uin)) } label: { Image(systemName: "paperclip") }
+                    .help("Attachments and reply drafts")
+            }.disabled(draft.sending)
+            HStack {
+                Spacer()
+                Button(draft.sending ? "Sending…" : "Send") { draft.send() }.disabled(!draft.canSend).keyboardShortcut(.defaultAction)
+                Button("Close") { WinMgr.shared.close("sess" + uin) }.keyboardShortcut(.cancelAction)
+            }
         }.padding(12).frame(minWidth: 420, minHeight: 320)
-            .onAppear { clear() }.onChange(of: s.history[uin]?.count) { _ in clear() }
-            .onChange(of: s.aiDrafts[uin]) { if let d = $0, text.isEmpty { text = d } }
-            .onChange(of: text) { [text] new in if new.count != text.count { Sound.play(new.count > text.count ? "msgtype" : "msgback") } }
-    }
-    func clear() { if s.unread[uin] != nil { s.unread[uin] = nil; ICQ.refreshTray() } }
-    func send() {
-        let v = text.trimmingCharacters(in: .whitespacesAndNewlines); guard !v.isEmpty else { return }
-        s.log(uin, "out", v); Sound.play("msgsent"); text = ""; s.botReply(uin); s.aiDrafts[uin] = nil
+            .onAppear { draft.updateSuggestion() }
+            .onChange(of: s.aiDrafts[uin]) { _ in draft.updateSuggestion() }
+            .onChange(of: draft.text) { [text = draft.text] new in if new.count != text.count { Sound.play(new.count > text.count ? "msgtype" : "msgback") } }
     }
 }
 
@@ -227,7 +242,10 @@ struct ModernAdd: View {
     @State private var uin = ""
     static let size = CGSize(width: 340, height: 210)
     var body: some View {
-        let go = { if Store.shared.add(name, uin: uin) != nil { WinMgr.shared.close("add") } }
+        let go = {
+            if Store.shared.add(name, uin: uin) != nil { WinMgr.shared.close("add") }
+            else { notice("Enter a nickname and choose a number that is not already in use.") }
+        }
         VStack(spacing: 12) {
             Form { TextField("Nickname", text: $name).onSubmit(go); TextField("ID (optional)", text: $uin).onSubmit(go) }.formStyle(.columns)
             Text("Dummy entry only – no real user is searched or added.").font(.caption).foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)

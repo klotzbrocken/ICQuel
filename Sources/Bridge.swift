@@ -5,11 +5,11 @@ import Contacts
 
 /// Messages bridge (iMessage via the Messages app of this Mac).
 /// Sending goes through AppleScript (needs the one-time Automation permission), receiving reads ~/Library/Messages/chat.db
-/// read-only (needs Full Disk Access). Only messages from contacts you explicitly connected are used; nothing else is read or stored.
+/// read-only (needs Full Disk Access). Polling checks routing metadata before reading content from an approved conversation.
 enum Bridge {
     /// SelfTest points this at a fixture database.
     static var dbOverride: String?
-    static var dbPath: String { dbOverride ?? NSHomeDirectory() + "/Library/Messages/chat.db" }
+    static var dbPath: String { dbOverride ?? (Persist.testMode ? Persist.dir.appendingPathComponent("chat.db").path : NSHomeDirectory() + "/Library/Messages/chat.db") }
 
     enum Access: Equatable { case ok, noFullDiskAccess, missing }
 
@@ -21,6 +21,7 @@ enum Bridge {
         return db
     }
     static func checkAccess() -> Access {
+        if Persist.testMode && dbOverride == nil { return .missing }
         guard FileManager.default.fileExists(atPath: dbPath) || FileManager.default.isReadableFile(atPath: dbPath) else {
             // the file exists but may be hidden by privacy protection: distinguish by trying to open it
             return open() == nil ? (FileManager.default.fileExists(atPath: NSHomeDirectory() + "/Library/Messages") ? .noFullDiskAccess : .missing) : .ok
@@ -41,41 +42,137 @@ enum Bridge {
         return sqlite3_column_int64(st, 0)
     }
 
-    struct Incoming { var rowid: Int64; var handle: String; var text: String; var date: Date; var imessage: Bool; var group: Bool; var files: [String] = []; var chatGuid: String? = nil }
-    /// Incoming (not from me) messages with an id above `after`; reactions are skipped.
-    static func incoming(after: Int64) -> [Incoming] {
-        guard let db = open() else { return [] }
+    /// Snapshot of the user's routing choices. Ambiguous IDs or addresses always
+    /// override auto-add. Only an exact group GUID can authorize a group.
+    struct Policy: Equatable {
+        enum Route { case existing(String), add }
+        let autoAdd: Bool
+        let groups: Bool
+        private var destinations = [String: String]()
+        private var blocked = Set<String>()
+
+        init(contacts: [Contact], autoAdd: Bool, groups: Bool) {
+            self.autoAdd = autoAdd
+            self.groups = groups
+            let counts = Dictionary(grouping: contacts, by: \.uin)
+            for c in contacts where c.isIM {
+                guard let h = c.bridge, let key = c.isGroup ? h : canonical(h) else { continue }
+                if destinations[key] != nil || counts[c.uin]?.count != 1 { blocked.insert(key) }
+                destinations[key] = c.uin
+            }
+        }
+        func route(_ m: Incoming) -> Route? {
+            guard m.imessage else { return nil }
+            let key: String
+            if m.group {
+                guard groups, let guid = m.chatGuid, !guid.isEmpty else { return nil }
+                key = "group:" + guid
+            } else {
+                guard let address = canonical(m.handle) else { return nil }
+                key = address
+            }
+            guard !blocked.contains(key) else { return nil }
+            if let id = destinations[key] { return .existing(id) }
+            return autoAdd && !m.group ? .add : nil
+        }
+    }
+
+    struct Incoming {
+        var rowid: Int64; var handle: String; var text: String; var date: Date
+        var imessage: Bool; var group: Bool; var files: [String] = []; var chatGuid: String? = nil
+        var guid: String? = nil
+        var sourceID: String { "im:" + (guid ?? String(rowid)) }
+    }
+    struct Batch { var cursor: Int64; var messages: [Incoming] = [] }
+
+    /// Messages GUIDs survive a database rebuild. Old databases without that
+    /// column use the unique ROWID in this database.
+    private static func guidColumn(_ db: OpaquePointer) -> String {
+        sqlite3_table_column_metadata(db, nil, "message", "guid", nil, nil, nil, nil, nil) == SQLITE_OK ? "m.guid" : "NULL"
+    }
+    private static func column(_ st: OpaquePointer?, _ index: Int32) -> String? {
+        sqlite3_column_text(st, index).map { String(cString: $0) }
+    }
+    private static let directOnly = """
+        m.service = 'iMessage' AND m.cache_roomnames IS NULL
+        AND NOT EXISTS (SELECT 1 FROM chat_message_join j JOIN chat c ON c.ROWID = j.chat_id
+                        WHERE j.message_id = m.ROWID AND c.style = 43)
+        """
+
+    /// Never project text, typedstream or attachment paths in the metadata pass.
+    /// The open cursor pins the SQLite read snapshot for the second query.
+    static func incoming(after: Int64, policy: Policy) -> Batch? {
+        guard let db = open() else { return nil }
         defer { sqlite3_close(db) }
         let sql = """
-        SELECT m.ROWID, m.text, m.attributedBody, m.date, h.id, m.service, m.cache_roomnames IS NOT NULL, (SELECT c.guid FROM chat_message_join j JOIN chat c ON c.ROWID = j.chat_id WHERE j.message_id = m.ROWID LIMIT 1) FROM message m LEFT JOIN handle h ON m.handle_id = h.ROWID
-        WHERE m.ROWID > ?1 AND m.is_from_me = 0 AND (m.associated_message_type IS NULL OR m.associated_message_type = 0) ORDER BY m.ROWID LIMIT 200
+        SELECT m.ROWID, m.date, h.id, m.service, m.cache_roomnames IS NOT NULL,
+          (SELECT c.guid FROM chat_message_join j JOIN chat c ON c.ROWID = j.chat_id WHERE j.message_id = m.ROWID LIMIT 1),
+          (SELECT c.style FROM chat_message_join j JOIN chat c ON c.ROWID = j.chat_id WHERE j.message_id = m.ROWID LIMIT 1),
+          (SELECT COUNT(*) FROM chat_message_join j WHERE j.message_id = m.ROWID), \(guidColumn(db))
+        FROM message m LEFT JOIN handle h ON m.handle_id = h.ROWID
+        WHERE m.ROWID > ?1 AND m.is_from_me = 0 AND (m.associated_message_type IS NULL OR m.associated_message_type = 0)
+        ORDER BY m.ROWID LIMIT 200
         """
         var st: OpaquePointer?
         defer { sqlite3_finalize(st) }
-        guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { return [] }
+        guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { return nil }
         sqlite3_bind_int64(st, 1, after)
-        var out: [Incoming] = []
-        while sqlite3_step(st) == SQLITE_ROW {
+        var batch = Batch(cursor: after)
+        while true {
+            switch sqlite3_step(st) {
+            case SQLITE_DONE: return batch
+            case SQLITE_ROW: break
+            default: return nil  // retry the entire page on a read failure
+            }
             let id = sqlite3_column_int64(st, 0)
-            let files = attachmentFiles(db, id)
-            var text = messageText(st, 1, 2); if !files.isEmpty, text == "[Attachment]" { text = "" }
-            let date = Date(timeIntervalSinceReferenceDate: Double(sqlite3_column_int64(st, 3)) / 1_000_000_000)
-            let handle = sqlite3_column_text(st, 4).map { String(cString: $0) } ?? ""
-            let service = sqlite3_column_text(st, 5).map { String(cString: $0) } ?? ""
-            out.append(Incoming(rowid: id, handle: handle, text: text, date: date, imessage: service == "iMessage", group: sqlite3_column_int(st, 6) != 0, files: files, chatGuid: sqlite3_column_text(st, 7).map { String(cString: $0) }))
+            batch.cursor = id  // an entirely filtered page still makes progress
+            guard column(st, 3) == "iMessage", sqlite3_column_int(st, 7) <= 1 else { continue }
+            let date = Date(timeIntervalSinceReferenceDate: Double(sqlite3_column_int64(st, 1)) / 1_000_000_000)
+            let group = sqlite3_column_int(st, 4) != 0 || sqlite3_column_int(st, 6) == 43
+            var item = Incoming(rowid: id, handle: column(st, 2) ?? "", text: "", date: date,
+                                imessage: true, group: group, chatGuid: column(st, 5), guid: column(st, 8))
+            guard policy.route(item) != nil else { continue }
+            guard let body = content(db, id) else { return nil }
+            item.text = body.text; item.files = body.files
+            batch.messages.append(item)
         }
-        return out
     }
 
-    /// Files attached to a message (needs the same Full Disk Access as chat.db).
-    private static func attachmentFiles(_ db: OpaquePointer?, _ rowid: Int64) -> [String] {
+    #if DEBUG
+    static var contentRead: ((Int64) -> Void)?
+    static var attachmentsRead: ((Int64) -> Void)?
+    #endif
+
+    private static func content(_ db: OpaquePointer, _ rowid: Int64) -> (text: String, files: [String])? {
+        #if DEBUG
+        contentRead?(rowid)
+        #endif
         var st: OpaquePointer?; defer { sqlite3_finalize(st) }
-        guard sqlite3_prepare_v2(db, "SELECT a.filename FROM message_attachment_join j JOIN attachment a ON a.ROWID = j.attachment_id WHERE j.message_id = ?1 ORDER BY a.ROWID", -1, &st, nil) == SQLITE_OK else { return [] }
+        guard sqlite3_prepare_v2(db, "SELECT text, attributedBody FROM message WHERE ROWID = ?1", -1, &st, nil) == SQLITE_OK else { return nil }
+        sqlite3_bind_int64(st, 1, rowid)
+        guard sqlite3_step(st) == SQLITE_ROW, let files = attachmentFiles(db, rowid) else { return nil }
+        let text = messageText(st, 0, 1)
+        return (!files.isEmpty && text == "[Attachment]" ? "" : text, files)
+    }
+
+    private static func attachmentFiles(_ db: OpaquePointer?, _ rowid: Int64) -> [String]? {
+        #if DEBUG
+        attachmentsRead?(rowid)
+        #endif
+        var st: OpaquePointer?; defer { sqlite3_finalize(st) }
+        guard sqlite3_prepare_v2(db, "SELECT a.filename FROM message_attachment_join j JOIN attachment a ON a.ROWID = j.attachment_id WHERE j.message_id = ?1 ORDER BY a.ROWID", -1, &st, nil) == SQLITE_OK else { return nil }
         sqlite3_bind_int64(st, 1, rowid)
         var out: [String] = []
-        while sqlite3_step(st) == SQLITE_ROW { if let p = sqlite3_column_text(st, 0) { out.append((String(cString: p) as NSString).expandingTildeInPath) } }
-        return out
+        while true {
+            switch sqlite3_step(st) {
+            case SQLITE_DONE: return out
+            case SQLITE_ROW:
+                if let path = column(st, 0) { out.append((path as NSString).expandingTildeInPath) }
+            default: return nil
+            }
+        }
     }
+
     /// Newer macOS versions keep the text only inside the `attributedBody` typedstream: "NSString" ... 0x2B <length> <utf8>.
     /// Text of a message row: the `text` column, else the typedstream in `attributedBody`; "[Attachment]" when only an object is left.
     private static func messageText(_ st: OpaquePointer?, _ textCol: Int32, _ bodyCol: Int32) -> String {
@@ -103,7 +200,7 @@ enum Bridge {
         defer { sqlite3_close(db) }
         let sql = """
         SELECT m.is_read, h.id FROM message m JOIN handle h ON m.handle_id = h.ROWID
-        WHERE m.is_from_me = 0 AND (m.associated_message_type IS NULL OR m.associated_message_type = 0) AND m.cache_roomnames IS NULL ORDER BY m.ROWID DESC LIMIT 600
+        WHERE m.is_from_me = 0 AND (m.associated_message_type IS NULL OR m.associated_message_type = 0) AND \(directOnly) ORDER BY m.ROWID DESC LIMIT 600
         """
         var st: OpaquePointer?
         defer { sqlite3_finalize(st) }
@@ -115,30 +212,30 @@ enum Bridge {
         }
         return unread
     }
-    struct Conversation { var handle: String; var last: String; var date: Date; var count: Int }
+    struct Conversation { var handle: String; var date: Date; var count: Int }
     /// The most recent one-to-one conversations (newest first), found in the last few thousand messages.
     static func conversations(limit: Int) -> [Conversation] {
         guard let db = open() else { return [] }
         defer { sqlite3_close(db) }
         let sql = """
-        SELECT m.text, m.attributedBody, m.date, h.id FROM message m JOIN handle h ON m.handle_id = h.ROWID
-        WHERE (m.associated_message_type IS NULL OR m.associated_message_type = 0) AND m.cache_roomnames IS NULL ORDER BY m.ROWID DESC LIMIT 4000
+        SELECT m.date, h.id FROM message m JOIN handle h ON m.handle_id = h.ROWID
+        WHERE (m.associated_message_type IS NULL OR m.associated_message_type = 0) AND \(directOnly) ORDER BY m.ROWID DESC LIMIT 4000
         """
         var st: OpaquePointer?
         defer { sqlite3_finalize(st) }
         guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { return [] }
         var out: [Conversation] = []
         while sqlite3_step(st) == SQLITE_ROW {
-            guard let hid = sqlite3_column_text(st, 3).map({ String(cString: $0) }) else { continue }
+            guard let hid = column(st, 1), canonical(hid) != nil else { continue }
             if let i = out.firstIndex(where: { same($0.handle, hid) || $0.handle == hid }) { out[i].count += 1; continue }
             guard out.count < limit else { continue }
-            let text = messageText(st, 0, 1)
-            out.append(Conversation(handle: hid, last: text, date: Date(timeIntervalSinceReferenceDate: Double(sqlite3_column_int64(st, 2)) / 1_000_000_000), count: 1))
+            out.append(Conversation(handle: hid, date: Date(timeIntervalSinceReferenceDate: Double(sqlite3_column_int64(st, 0)) / 1_000_000_000), count: 1))
         }
         return out
     }
     /// Names from the Contacts app for phone numbers / e-mail addresses (asks for Contacts access once; without it the handle is shown).
     static func names(for handles: [String], done: @escaping ([String: String]) -> Void) {
+        guard !Persist.testMode, !handles.isEmpty else { done([:]); return }
         let store = CNContactStore()
         store.requestAccess(for: .contacts) { ok, err in
             if !ok { NSLog("Contacts access not granted: \(err?.localizedDescription ?? "denied")") }
@@ -156,37 +253,56 @@ enum Bridge {
             done(out)
         }
     }
-    struct Recent { var fromMe: Bool; var text: String; var date: Date; var files: [String] = [] }
-    /// The last `limit` messages (both directions) exchanged with one handle, oldest first.
+    struct Recent {
+        var fromMe: Bool; var from: String; var text: String; var date: Date
+        var files: [String]; var sourceID: String
+    }
     static func recent(handle: String, limit: Int) -> [Recent] {
-        guard let db = open() else { return [] }
+        guard canonical(handle) != nil else { return [] }
+        return history(target: handle, group: false, limit: limit)
+    }
+
+    /// The import picker lists chat metadata. Text and attachments are only
+    /// requested for a selected conversation, never for the surrounding rows.
+    private static func history(target: String, group: Bool, limit: Int) -> [Recent] {
+        guard limit > 0, let db = open() else { return [] }
         defer { sqlite3_close(db) }
+        let source = group
+            ? "JOIN chat_message_join j ON j.message_id = m.ROWID JOIN chat c ON c.ROWID = j.chat_id"
+            : ""
+        let whereChat = group ? "m.service = 'iMessage' AND c.guid = ?1 AND c.style = 43" : directOnly
         let sql = """
-        SELECT m.text, m.attributedBody, m.date, m.is_from_me, h.id, m.ROWID FROM message m LEFT JOIN handle h ON m.handle_id = h.ROWID
-        WHERE (m.associated_message_type IS NULL OR m.associated_message_type = 0) AND m.cache_roomnames IS NULL ORDER BY m.ROWID DESC LIMIT 800
+        SELECT m.ROWID, m.date, m.is_from_me, h.id, \(guidColumn(db))
+        FROM message m \(source) LEFT JOIN handle h ON m.handle_id = h.ROWID
+        WHERE \(whereChat) AND (m.associated_message_type IS NULL OR m.associated_message_type = 0)
+        ORDER BY m.ROWID DESC LIMIT 4000
         """
         var st: OpaquePointer?
         defer { sqlite3_finalize(st) }
         guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { return [] }
-        var out: [Recent] = []
-        while sqlite3_step(st) == SQLITE_ROW, out.count < limit {
-            guard let hid = sqlite3_column_text(st, 4).map({ String(cString: $0) }), same(hid, handle) else { continue }
-            let files = attachmentFiles(db, sqlite3_column_int64(st, 5))
-            var text = messageText(st, 0, 1); if !files.isEmpty, text == "[Attachment]" { text = "" }
-            out.append(Recent(fromMe: sqlite3_column_int(st, 3) != 0, text: text, date: Date(timeIntervalSinceReferenceDate: Double(sqlite3_column_int64(st, 2)) / 1_000_000_000), files: files))
+        if group { sqlite3_bind_text(st, 1, target, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+        var result: [Recent] = []
+        while result.count < limit, sqlite3_step(st) == SQLITE_ROW {
+            let from = column(st, 3) ?? ""
+            guard group || same(target, from) else { continue }
+            let id = sqlite3_column_int64(st, 0)
+            guard let body = content(db, id) else { return [] }
+            let time = Date(timeIntervalSinceReferenceDate: Double(sqlite3_column_int64(st, 1)) / 1_000_000_000)
+            result.append(Recent(fromMe: sqlite3_column_int(st, 2) != 0, from: from, text: body.text, date: time,
+                                 files: body.files, sourceID: "im:" + (column(st, 4) ?? String(id))))
         }
-        return out.reversed()
+        return result.reversed()
     }
 
     // MARK: group chats
-    struct Group { var guid: String; var name: String; var last: String; var date: Date }
+    struct Group { var guid: String; var name: String; var date: Date }
     /// The most recent group chats (newest first); a group without a name is called after up to three participants.
     static func groups(limit: Int) -> [Group] {
         guard let db = open() else { return [] }
         defer { sqlite3_close(db) }
         let sql = """
-        SELECT c.guid, c.display_name, m.text, m.attributedBody, m.date, c.ROWID FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID JOIN chat c ON c.ROWID = j.chat_id
-        WHERE c.style = 43 AND (m.associated_message_type IS NULL OR m.associated_message_type = 0) ORDER BY m.ROWID DESC LIMIT 4000
+        SELECT c.guid, c.display_name, m.date, c.ROWID FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID JOIN chat c ON c.ROWID = j.chat_id
+        WHERE c.style = 43 AND m.service = 'iMessage' AND (m.associated_message_type IS NULL OR m.associated_message_type = 0) ORDER BY m.ROWID DESC LIMIT 4000
         """
         var st: OpaquePointer?
         defer { sqlite3_finalize(st) }
@@ -195,8 +311,8 @@ enum Bridge {
         while sqlite3_step(st) == SQLITE_ROW, out.count < limit {
             guard let guid = sqlite3_column_text(st, 0).map({ String(cString: $0) }), seen.insert(guid).inserted else { continue }
             var name = sqlite3_column_text(st, 1).map { String(cString: $0) } ?? ""
-            if name.isEmpty { name = participants(db, sqlite3_column_int64(st, 5)).prefix(3).joined(separator: ", ") }
-            out.append(Group(guid: guid, name: name.isEmpty ? "Group" : name, last: messageText(st, 2, 3), date: Date(timeIntervalSinceReferenceDate: Double(sqlite3_column_int64(st, 4)) / 1_000_000_000)))
+            if name.isEmpty { name = participants(db, sqlite3_column_int64(st, 3)).prefix(3).joined(separator: ", ") }
+            out.append(Group(guid: guid, name: name.isEmpty ? "Group" : name, date: Date(timeIntervalSinceReferenceDate: Double(sqlite3_column_int64(st, 2)) / 1_000_000_000)))
         }
         return out
     }
@@ -209,56 +325,59 @@ enum Bridge {
         return out
     }
     /// The last messages of one group chat (oldest first); `from` is the sender's handle for incoming ones.
-    static func recentGroup(guid: String, limit: Int) -> [(fromMe: Bool, from: String, text: String, date: Date, files: [String])] {
-        guard let db = open() else { return [] }
-        defer { sqlite3_close(db) }
-        let sql = """
-        SELECT m.text, m.attributedBody, m.date, m.is_from_me, h.id, m.ROWID FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID JOIN chat c ON c.ROWID = j.chat_id LEFT JOIN handle h ON h.ROWID = m.handle_id
-        WHERE c.guid = ?1 AND (m.associated_message_type IS NULL OR m.associated_message_type = 0) ORDER BY m.ROWID DESC LIMIT ?2
-        """
-        var st: OpaquePointer?
-        defer { sqlite3_finalize(st) }
-        guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { return [] }
-        sqlite3_bind_text(st, 1, guid, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)); sqlite3_bind_int(st, 2, Int32(limit))
-        var out: [(fromMe: Bool, from: String, text: String, date: Date, files: [String])] = []
-        while sqlite3_step(st) == SQLITE_ROW {
-            let files = attachmentFiles(db, sqlite3_column_int64(st, 5))
-            var text = messageText(st, 0, 1); if !files.isEmpty, text == "[Attachment]" { text = "" }
-            out.append((sqlite3_column_int(st, 3) != 0, sqlite3_column_text(st, 4).map { String(cString: $0) } ?? "", text, Date(timeIntervalSinceReferenceDate: Double(sqlite3_column_int64(st, 2)) / 1_000_000_000), files))
-        }
-        return out.reversed()
+    static func recentGroup(guid: String, limit: Int) -> [Recent] {
+        guard !guid.isEmpty else { return [] }
+        return history(target: guid, group: true, limit: limit)
     }
 
     // MARK: delivery / read status of my own messages
-    /// State of the newest message I sent to a 1:1 handle: 0 sent, 1 delivered, 2 read (with the time of that state).
-    static func receipt(handle: String) -> (state: Int, date: Date)? {
-        guard let db = open() else { return nil }
+    /// A local handoff without a source ID does not imply delivery or read.
+    static func receipt(handle: String, sourceID: String) -> (state: Int, date: Date)? {
+        guard sourceID.hasPrefix("im:"), sourceID.count > 3, let db = open() else { return nil }
         defer { sqlite3_close(db) }
+        let id = String(sourceID.dropFirst(3))
+        // The real chat.db indexes GUIDs. Avoid scanning the entire database
+        // for every open conversation on each poll.
+        let identifier = guidColumn(db) == "NULL" ? "m.ROWID" : "m.guid"
         let sql = """
         SELECT m.is_delivered, m.date_delivered, m.date_read, m.date, h.id FROM message m JOIN handle h ON m.handle_id = h.ROWID
-        WHERE m.is_from_me = 1 AND m.cache_roomnames IS NULL AND (m.associated_message_type IS NULL OR m.associated_message_type = 0) ORDER BY m.ROWID DESC LIMIT 400
+        WHERE m.is_from_me = 1 AND \(directOnly) AND (m.associated_message_type IS NULL OR m.associated_message_type = 0)
+        AND \(identifier) = ?1 LIMIT 2
         """
         var st: OpaquePointer?
         defer { sqlite3_finalize(st) }
         guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK else { return nil }
+        sqlite3_bind_text(st, 1, id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        guard sqlite3_step(st) == SQLITE_ROW, let hid = column(st, 4), same(hid, handle) else { return nil }
         func d(_ i: Int32) -> Date { Date(timeIntervalSinceReferenceDate: Double(sqlite3_column_int64(st, i)) / 1_000_000_000) }
-        while sqlite3_step(st) == SQLITE_ROW {
-            guard let hid = sqlite3_column_text(st, 4).map({ String(cString: $0) }), same(hid, handle) || hid == handle else { continue }
-            if sqlite3_column_int64(st, 2) > 0 { return (2, d(2)) }
-            if sqlite3_column_int(st, 0) != 0 || sqlite3_column_int64(st, 1) > 0 { return (1, sqlite3_column_int64(st, 1) > 0 ? d(1) : d(3)) }
-            return (0, d(3))
-        }
-        return nil
+        let state: (Int, Date)
+        if sqlite3_column_int64(st, 2) > 0 { state = (2, d(2)) }
+        else if sqlite3_column_int(st, 0) != 0 || sqlite3_column_int64(st, 1) > 0 {
+            state = (1, sqlite3_column_int64(st, 1) > 0 ? d(1) : d(3))
+        } else { state = (0, d(3)) }
+        return sqlite3_step(st) == SQLITE_DONE ? state : nil
     }
 
     // MARK: handles
-    /// Phone numbers compare by their digits (country code may be missing), e-mail addresses case-insensitively.
+    /// Compare complete numbers only. Guessing a country from a local prefix
+    /// or matching the last seven digits can route a reply to the wrong chat.
+    static func canonical(_ raw: String) -> String? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.contains("@") {
+            guard !value.contains(":"), !value.contains(where: { $0.isWhitespace }),
+                  value.split(separator: "@", omittingEmptySubsequences: false).count == 2,
+                  !value.hasPrefix("@"), !value.hasSuffix("@") else { return nil }
+            return value.lowercased()
+        }
+        let compact = value.filter { !" ()-.\u{00a0}".contains($0) }
+        let intl = compact.hasPrefix("+") || compact.hasPrefix("00")
+        let digits = compact.dropFirst(intl ? (compact.hasPrefix("+") ? 1 : 2) : 0)
+        guard (7...15).contains(digits.count), digits.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        return (intl ? "+" : "") + digits
+    }
     static func same(_ a: String, _ b: String) -> Bool {
-        if a.contains("@") || b.contains("@") { return a.lowercased() == b.lowercased() }
-        func core(_ s: String) -> String { String(s.filter(\.isNumber).drop { $0 == "0" }) }   // drop 00 / 0 prefixes
-        let x = core(a), y = core(b)
-        guard x.count >= 7, y.count >= 7 else { return false }
-        return x == y || x.hasSuffix(y) || y.hasSuffix(x)
+        guard let x = canonical(a) else { return false }
+        return x == canonical(b)
     }
 
     // MARK: sending
@@ -276,33 +395,57 @@ enum Bridge {
         end tell
         """
     }
-    /// Sends a file (picture, GIF, document) through Messages.app.
-    static func sendFile(_ file: URL, to handle: String, done: @escaping (String?) -> Void) {
-        DispatchQueue.main.async {
-            func run(_ participant: Bool) -> String? {
-                var err: NSDictionary?
-                let src = handle.hasPrefix("group:")
-                    ? "tell application \"Messages\"\nsend POSIX file \(lit(file.path)) to chat id \(lit(String(handle.dropFirst(6))))\nend tell"
-                    : "tell application \"Messages\"\nset targetService to 1st service whose service type = iMessage\nset targetBuddy to \(participant ? "participant" : "buddy") \(lit(handle)) of targetService\nsend POSIX file \(lit(file.path)) to targetBuddy\nend tell"
-                NSAppleScript(source: src)?.executeAndReturnError(&err)
-                return err.map { ($0[NSAppleScript.errorMessage] as? String) ?? "AppleScript error \($0[NSAppleScript.errorNumber] ?? "")" }
+    enum Submission {
+        case accepted, rejected(String), uncertain(String)
+
+        var error: String? {
+            switch self {
+            case .accepted: return nil
+            case .rejected(let reason): return reason
+            case .uncertain(let reason): return "Check Messages before attempting to send again. " + reason
             }
-            done(run(true).flatMap { _ in run(false) })
         }
     }
-    /// Sends through Messages.app. `done` gets an error text or nil.
-    static func send(_ text: String, to handle: String, done: @escaping (String?) -> Void) {
-        DispatchQueue.main.async {
-            func run(_ participant: Bool) -> String? {
-                var err: NSDictionary?
-                NSAppleScript(source: script(text: text, handle: handle, participant: participant))?.executeAndReturnError(&err)
-                return err.map { ($0[NSAppleScript.errorMessage] as? String) ?? "AppleScript error \($0[NSAppleScript.errorNumber] ?? "")" }
-            }
-            done(run(true).flatMap { _ in run(false) })   // newer macOS: "participant", older: "buddy"
+
+    /// The older spelling is tried only at compile time. Never execute another send after an Apple event timeout.
+    private static func submit(_ source: (Bool) -> String) -> Submission {
+        precondition(Thread.isMainThread)
+        guard !Persist.testMode else { return .rejected("Live sending is disabled in this preview.") }
+        var error: NSDictionary?
+        for participant in [true, false] {
+            guard let script = NSAppleScript(source: source(participant)), script.compileAndReturnError(&error) else { continue }
+            error = nil
+            script.executeAndReturnError(&error)
+            guard let error else { return .accepted }
+            let code = error[NSAppleScript.errorNumber] as? Int ?? 0
+            let reason = error[NSAppleScript.errorMessage] as? String ?? "AppleScript error \(code)"
+            // Automation denied or the recipient/service was not found. Other errors may occur after handoff.
+            return [-1743, -1744, -1728, -1719].contains(code) ? .rejected(reason) : .uncertain(reason)
         }
+        return .rejected(error?[NSAppleScript.errorMessage] as? String ?? "Cannot prepare the Messages command.")
+    }
+
+    static func sendFile(_ file: URL, to handle: String, done: @escaping (String?) -> Void) {
+        DispatchQueue.main.async {
+            let result = submit { participant in
+                handle.hasPrefix("group:")
+                    ? "tell application \"Messages\"\nsend POSIX file \(lit(file.path)) to chat id \(lit(String(handle.dropFirst(6))))\nend tell"
+                    : "tell application \"Messages\"\nset targetService to 1st service whose service type = iMessage\nset targetBuddy to \(participant ? "participant" : "buddy") \(lit(handle)) of targetService\nsend POSIX file \(lit(file.path)) to targetBuddy\nend tell"
+            }
+            done(result.error)
+        }
+    }
+
+    /// Called synchronously on the main queue immediately after checking auto-reply authorization.
+    static func sendOnce(_ text: String, to handle: String) -> Submission {
+        submit { script(text: text, handle: handle, participant: $0) }
+    }
+    static func send(_ text: String, to handle: String, done: @escaping (String?) -> Void) {
+        DispatchQueue.main.async { done(sendOnce(text, to: handle).error) }
     }
     /// Harmless request that makes macOS show the Automation prompt (and list the app under Privacy > Automation).
     static func requestAutomation(done: @escaping (String) -> Void) {
+        guard !Persist.testMode else { done("Messages control is disabled in this preview."); return }
         DispatchQueue.global().async {
             var err: NSDictionary?
             NSAppleScript(source: "tell application \"Messages\" to get name")?.executeAndReturnError(&err)
@@ -311,6 +454,7 @@ enum Bridge {
         }
     }
     static func openPrivacySettings() {
+        guard !Persist.testMode else { return }
         if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") { NSWorkspace.shared.open(u) }
     }
 }

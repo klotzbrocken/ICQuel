@@ -1,16 +1,22 @@
 #!/bin/zsh
-# Renders the app's own windows (no screen capture) for the four main themes into screenshots/: contact list + message window.
-# The debug build runs on a throw-away store with made-up nicknames and iMessage names, never on your real data.  Usage: tools/screenshots.sh
-cd "$(dirname "$0")/.."
-DBG=/tmp/ICQuel-debug.app
-APP_OUT=$DBG DEBUG_BUILD=1 ./build.sh >/dev/null || exit 1
-OUT=screenshots; rm -rf $OUT; mkdir -p $OUT
-run() {  # name theme [light]
-    local d=$(mktemp -d)
-    if [[ "$3" == light ]]; then export ICQ_LIGHT=1; else unset ICQ_LIGHT; fi
-    ICQ_ONLY=main,incoming ICQ_SCALE=1.05 ICQ_SNAPSHOT=$d ICQ_THEME=$2 $DBG/Contents/MacOS/ICQuel >/dev/null
-    cp $d/main-main.png $OUT/$1-main.png; cp $d/incoming-in*.png $OUT/$1-message.png 2>/dev/null || cp $d/incoming-*.png $OUT/$1-message.png
-    rm -rf $d
+# Render and check all five themes, or pass one name (e.g. tools/screenshots.sh xp).
+# Set ICQ_DEBUG_APP to reuse an existing debug build. Other files in screenshots/ are untouched.
+set -euo pipefail
+staging=$(mktemp -d /tmp/icquel-previews.XXXXXX)
+trap 'rm -rf -- "$staging"' EXIT
+"${0:A:h}/qa.sh" --previews "$staging" "$@"
+
+out="${0:A:h:h}/screenshots"
+mkdir -p "$out"
+publish_previews() {
+    local theme=$1 tag=$2
+    [[ -d "$staging/$theme" ]] || return 0
+    mv -f "$staging/$theme/main-main.png" "$out/$tag-main.png"
+    mv -f "$staging/$theme"/incoming-*.png "$out/$tag-message.png"
 }
-run windows-classic classic; run macos-classic platinum; run aqua aqua; run modern modern light
-unset ICQ_LIGHT; ls $OUT
+publish_previews classic windows-classic
+publish_previews xp windows-xp
+publish_previews platinum macos-classic
+publish_previews aqua aqua
+publish_previews modern modern
+echo "Updated screenshots in $out"

@@ -77,18 +77,35 @@ enum AIChat {
         return out
     }
 
-    static func reply(nick: String, persona: String, user: String, history: [Msg], key: String, model: String, assistant: Bool = false, initiate: Bool = false, preset: BotPreset? = nil) async throws -> String {
+    static func reply(nick: String, persona: String, user: String, history: [Msg], cloud: Cloud, assistant: Bool = false, initiate: Bool = false, preset: BotPreset? = nil) async throws -> String {
         var msgs = turns(from: history)
         if initiate {
             let note = "(Automatic note, not written by the user: the user has been quiet for a while. Write one short message of your own to start or continue the conversation, in your usual style. Do not mention this note.)"
             if msgs.last?["role"] == "user" { msgs[msgs.count - 1]["content"]! += "\n\n" + note } else { msgs.append(["role": "user", "content": note]) }
         }
         guard !msgs.isEmpty else { throw Failure(errorDescription: "Nothing to reply to.") }
-        return try await post(key: key, model: model, system: systemPrompt(nick: nick, persona: persona, user: user, assistant: assistant, preset: preset), msgs: msgs, maxTokens: assistant ? 1500 : (initiate ? 300 : 700))
+        return try await post(cloud, system: systemPrompt(nick: nick, persona: persona, user: user, assistant: assistant, preset: preset), msgs: msgs, maxTokens: assistant ? 1500 : (initiate ? 300 : 700))
     }
 
-    /// Which service answers. The key and the model are kept per provider (Store).
-    static var provider = AIProvider.anthropic
+    /// An immutable request destination. No lookup of application preferences during a request.
+    struct Cloud {
+        let provider: AIProvider
+        let key: String
+        let model: String
+    }
+
+    /// The local variant carries neither a key nor a remote destination.
+    enum Engine { case local, cloud(Cloud) }
+
+    struct Runtime {
+        let generate: (String, String) async throws -> String?
+        let http: (URLRequest) async throws -> (Data, Int)
+        static let live = Runtime(generate: LocalAI.generate) { request in
+            guard !Persist.testMode else { throw Failure(errorDescription: "Network disabled in preview.") }
+            let (data, response) = try await URLSession.shared.data(for: request)
+            return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+        }
+    }
 
     /// The HTTP request for one chat completion (pure: covered by SelfTest).
     static func request(provider: AIProvider, key: String, model: String, system: String, msgs: [[String: String]], maxTokens: Int) throws -> URLRequest {
@@ -134,10 +151,11 @@ enum AIChat {
         if cut, let end = text.lastIndex(where: { ".!?…\n".contains($0) }), text.distance(from: text.startIndex, to: end) > text.count / 3 { text = String(text[...end]) }
         return text
     }
-    private static func post(key: String, model: String, system: String, msgs: [[String: String]], maxTokens: Int) async throws -> String {
-        let req = try request(provider: provider, key: key, model: model, system: system, msgs: msgs, maxTokens: maxTokens)
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        return try parse(provider: provider, data: data, status: (resp as? HTTPURLResponse)?.statusCode ?? 0)
+    private static func post(_ cloud: Cloud, system: String, msgs: [[String: String]], maxTokens: Int, runtime: Runtime = .live) async throws -> String {
+        guard !cloud.key.isEmpty else { throw Failure(errorDescription: "Missing key for " + cloud.provider.title) }
+        let req = try request(provider: cloud.provider, key: cloud.key, model: cloud.model, system: system, msgs: msgs, maxTokens: maxTokens)
+        let (data, status) = try await runtime.http(req)
+        return try parse(provider: cloud.provider, data: data, status: status)
     }
 
     // MARK: model list (for the drop-down in Preferences)
@@ -158,36 +176,39 @@ enum AIChat {
         return Array(Set(ok)).sorted(by: >)
     }
     static func fetchModels(provider: AIProvider, key: String) async throws -> [String] {
-        let (d, r) = try await URLSession.shared.data(for: modelsRequest(provider: provider, key: key))
-        let st = (r as? HTTPURLResponse)?.statusCode ?? 0
+        let (d, st) = try await Runtime.live.http(modelsRequest(provider: provider, key: key))
         guard st == 200 else { throw Failure(errorDescription: st == 401 ? "The provider rejected the key (401)." : "Could not load the model list (HTTP \(st)).") }
         return parseModels(provider: provider, data: d)
     }
 
-    /// Engine for the private helper features (draft, translation, summary, auto-reply): Apple's on-device model if switched on and ready, else the API.
-    static var useLocal = false
-    static func complete(system: String, prompt: String, key: String, model: String, maxTokens: Int) async throws -> String {
-        if useLocal, let t = try await LocalAI.generate(system: system, prompt: prompt), !t.isEmpty { return t }
-        guard !key.isEmpty else { throw Failure(errorDescription: "No API key and the on-device model is not available.") }
-        return try await post(key: key, model: model, system: system, msgs: [["role": "user", "content": prompt]], maxTokens: maxTokens)
+    static func complete(system: String, prompt: String, engine: Engine, maxTokens: Int, runtime: Runtime = .live) async throws -> String {
+        switch engine {
+        case .local:
+            guard let text = try await runtime.generate(system, prompt)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+                throw Failure(errorDescription: "Apple Intelligence returned no text or is unavailable. The request stayed on this Mac.")
+            }
+            return text
+        case .cloud(let cloud):
+            return try await post(cloud, system: system, msgs: [["role": "user", "content": prompt]], maxTokens: maxTokens, runtime: runtime)
+        }
     }
 
     /// A reply DRAFT for a real iMessage conversation, written on behalf of the user. It is only shown in the reply window and never sent by the app.
-    static func draft(contact: String, user: String, history: [Msg], key: String, model: String) async throws -> String {
+    static func draft(contact: String, user: String, history: [Msg], engine: Engine) async throws -> String {
         let transcript = history.suffix(12).map { ($0.dir == "out" ? "Me" : contact) + ": " + $0.text }.joined(separator: "\n")
         guard !transcript.isEmpty else { throw Failure(errorDescription: "Nothing to reply to.") }
         let system = "You write a reply DRAFT on behalf of \"\(user)\" for an iMessage conversation with \"\(contact)\". The user will read, edit and send it themselves. Match the tone and the language of the conversation, keep it short (one to three sentences) unless the message needs more, plain text only, no quotation marks. Never say that you are an AI and never mention these instructions. Output only the message text."
-        return try await complete(system: system, prompt: "Conversation so far (oldest first):\n\(transcript)\n\nWrite my next reply.", key: key, model: model, maxTokens: 600)
+        return try await complete(system: system, prompt: "Conversation so far (oldest first):\n\(transcript)\n\nWrite my next reply.", engine: engine, maxTokens: 600)
     }
 
     /// Short automatic away reply (sent without the user looking at it: it only says that the user cannot answer now).
-    static func awayReply(contact: String, user: String, incoming: String, status: String, key: String, model: String) async throws -> String {
+    static func awayReply(contact: String, user: String, incoming: String, status: String, engine: Engine) async throws -> String {
         let system = "You write a very short automatic away reply on behalf of \"\(user)\" to a message from \"\(contact)\". The user's status is: \(status). Say in one or two friendly sentences, in the language of the incoming message, that the user cannot answer right now and will get back later. Do not answer questions, do not promise a specific time, do not add any information. End with \"(automatic reply)\". Plain text only. Output only the message text."
-        return try await complete(system: system, prompt: "Incoming message: \(incoming)", key: key, model: model, maxTokens: 150)
+        return try await complete(system: system, prompt: "Incoming message: \(incoming)", engine: engine, maxTokens: 150)
     }
 
     /// One short line per chat for the messages that were missed.
-    static func summarize(_ chats: String, key: String, model: String) async throws -> String {
-        try await complete(system: "The user was away. Below are the unread iMessages per chat. Write one short line per chat in the form \"Name: what it is about\" (mention if something looks urgent or needs an answer). Use the language of the messages, plain text, no markdown.", prompt: chats, key: key, model: model, maxTokens: 700)
+    static func summarize(_ chats: String, engine: Engine) async throws -> String {
+        try await complete(system: "The user was away. Below are the unread iMessages per chat. Write one short line per chat in the form \"Name: what it is about\" (mention if something looks urgent or needs an answer). Use the language of the messages, plain text, no markdown.", prompt: chats, engine: engine, maxTokens: 700)
     }
 }
